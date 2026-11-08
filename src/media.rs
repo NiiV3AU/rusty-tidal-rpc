@@ -1,4 +1,4 @@
-use std::{future::IntoFuture, sync::Arc};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use windows::Foundation::TypedEventHandler;
@@ -11,14 +11,14 @@ const TICKS_PER_MILLISECOND: i64 = 10_000;
 const WINDOWS_TO_UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PlaybackState {
+pub(crate) enum PlaybackState {
     Playing,
     Paused,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(clippy::enum_variant_names)]
-pub enum MediaEvent {
+pub(crate) enum MediaEvent {
     SessionsChanged,
     PlaybackInfoChanged,
     MediaPropertiesChanged,
@@ -26,26 +26,26 @@ pub enum MediaEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct TrackKey {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
+pub(crate) struct TrackKey {
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: String,
 }
 
 #[derive(Clone, Debug)]
-pub struct Track {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub state: PlaybackState,
-    pub position_ms: i64,
-    pub duration_ms: i64,
-    pub timeline_updated_unix_ms: i64,
-    pub artwork_url: Option<String>,
+pub(crate) struct Track {
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: String,
+    pub(crate) state: PlaybackState,
+    pub(crate) position_ms: i64,
+    pub(crate) duration_ms: i64,
+    pub(crate) timeline_updated_unix_ms: i64,
+    pub(crate) artwork_url: Option<String>,
 }
 
 impl Track {
-    pub fn key(&self) -> TrackKey {
+    pub(crate) fn key(&self) -> TrackKey {
         TrackKey {
             title: self.title.clone(),
             artist: self.artist.clone(),
@@ -53,7 +53,7 @@ impl Track {
         }
     }
 
-    pub fn effective_position_ms(&self, now_ms: i64) -> i64 {
+    pub(crate) fn effective_position_ms(&self, now_ms: i64) -> i64 {
         let elapsed = if self.state == PlaybackState::Playing {
             (now_ms - self.timeline_updated_unix_ms).max(0)
         } else {
@@ -64,12 +64,12 @@ impl Track {
 }
 
 struct SessionTokens {
-    playback_token: i64,
-    media_props_token: i64,
-    timeline_token: i64,
+    playback: i64,
+    media_props: i64,
+    timeline: i64,
 }
 
-pub struct TidalMedia {
+pub(crate) struct TidalMedia {
     manager: GlobalSystemMediaTransportControlsSessionManager,
     manager_token: Option<i64>,
     active_session: Option<GlobalSystemMediaTransportControlsSession>,
@@ -78,23 +78,21 @@ pub struct TidalMedia {
 }
 
 impl TidalMedia {
-    pub fn connect<F>(on_event: F) -> Result<Self>
+    pub(crate) fn connect<F>(on_event: F) -> Result<Self>
     where
         F: Fn(MediaEvent) + Send + Sync + 'static,
     {
-        let manager = futures_lite::future::block_on(
-            GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.into_future(),
-        )
-        .context("Windows denied global media-session access")?;
+        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?
+            .join()
+            .context("Windows denied global media-session access")?;
 
         let on_event = Arc::new(on_event);
         let cb = Arc::clone(&on_event);
-        let manager_token = manager.SessionsChanged(&TypedEventHandler::new(
-            move |_sender, _args| {
+        let manager_token =
+            manager.SessionsChanged(&TypedEventHandler::new(move |_sender, _args| {
                 cb(MediaEvent::SessionsChanged);
                 Ok(())
-            },
-        ))?;
+            }))?;
 
         let mut media = Self {
             manager,
@@ -108,7 +106,7 @@ impl TidalMedia {
         Ok(media)
     }
 
-    pub fn sync_session(&mut self) -> Result<bool> {
+    pub(crate) fn sync_session(&mut self) -> Result<bool> {
         let current_session = self.find_tidal_session()?;
         match (current_session, &self.active_session) {
             (Some(new_session), Some(existing)) => {
@@ -144,33 +142,30 @@ impl TidalMedia {
         session: GlobalSystemMediaTransportControlsSession,
     ) -> Result<()> {
         let cb1 = Arc::clone(&self.on_event);
-        let playback_token = session.PlaybackInfoChanged(&TypedEventHandler::new(
-            move |_sender, _args| {
+        let playback_token =
+            session.PlaybackInfoChanged(&TypedEventHandler::new(move |_sender, _args| {
                 cb1(MediaEvent::PlaybackInfoChanged);
                 Ok(())
-            },
-        ))?;
+            }))?;
 
         let cb2 = Arc::clone(&self.on_event);
-        let media_props_token = session.MediaPropertiesChanged(&TypedEventHandler::new(
-            move |_sender, _args| {
+        let media_props_token =
+            session.MediaPropertiesChanged(&TypedEventHandler::new(move |_sender, _args| {
                 cb2(MediaEvent::MediaPropertiesChanged);
                 Ok(())
-            },
-        ))?;
+            }))?;
 
         let cb3 = Arc::clone(&self.on_event);
-        let timeline_token = session.TimelinePropertiesChanged(&TypedEventHandler::new(
-            move |_sender, _args| {
+        let timeline_token =
+            session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_sender, _args| {
                 cb3(MediaEvent::TimelinePropertiesChanged);
                 Ok(())
-            },
-        ))?;
+            }))?;
 
         self.session_tokens = Some(SessionTokens {
-            playback_token,
-            media_props_token,
-            timeline_token,
+            playback: playback_token,
+            media_props: media_props_token,
+            timeline: timeline_token,
         });
         self.active_session = Some(session);
         Ok(())
@@ -180,9 +175,9 @@ impl TidalMedia {
         if let (Some(session), Some(tokens)) =
             (self.active_session.take(), self.session_tokens.take())
         {
-            let _ = session.RemovePlaybackInfoChanged(tokens.playback_token);
-            let _ = session.RemoveMediaPropertiesChanged(tokens.media_props_token);
-            let _ = session.RemoveTimelinePropertiesChanged(tokens.timeline_token);
+            let _ = session.RemovePlaybackInfoChanged(tokens.playback);
+            let _ = session.RemoveMediaPropertiesChanged(tokens.media_props);
+            let _ = session.RemoveTimelinePropertiesChanged(tokens.timeline);
         }
     }
 
@@ -200,18 +195,15 @@ impl TidalMedia {
         Ok(None)
     }
 
-    pub fn current(&mut self) -> Result<Option<Track>> {
+    pub(crate) fn current(&mut self) -> Result<Option<Track>> {
         let _ = self.sync_session();
         let Some(session) = &self.active_session else {
             return Ok(None);
         };
 
-        let playback = match session.GetPlaybackInfo() {
-            Ok(p) => p,
-            Err(_) => {
-                self.unregister_session();
-                return Ok(None);
-            }
+        let Ok(playback) = session.GetPlaybackInfo() else {
+            self.unregister_session();
+            return Ok(None);
         };
 
         let state = match playback.PlaybackStatus()? {
@@ -220,8 +212,7 @@ impl TidalMedia {
             _ => return Ok(None),
         };
 
-        let properties =
-            futures_lite::future::block_on(session.TryGetMediaPropertiesAsync()?.into_future())?;
+        let properties = session.TryGetMediaPropertiesAsync()?.join()?;
         let timeline = session.GetTimelineProperties()?;
         let title = properties.Title()?.to_string();
         if title.trim().is_empty() {
@@ -230,14 +221,16 @@ impl TidalMedia {
 
         let artist = properties.Artist()?.to_string();
         let album_artist = properties.AlbumArtist()?.to_string();
+        let subtitle = properties
+            .Subtitle()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+
+        let artist = resolve_display_artist(&artist, &album_artist, &subtitle, &title);
 
         Ok(Some(Track {
             title,
-            artist: if artist.trim().is_empty() {
-                album_artist
-            } else {
-                artist
-            },
+            artist,
             album: properties.AlbumTitle()?.to_string(),
             state,
             position_ms: timeline.Position()?.Duration / TICKS_PER_MILLISECOND,
@@ -248,6 +241,75 @@ impl TidalMedia {
             artwork_url: None,
         }))
     }
+}
+
+pub(crate) fn resolve_display_artist(
+    artist: &str,
+    album_artist: &str,
+    subtitle: &str,
+    title: &str,
+) -> String {
+    let mut resolved = artist.trim().to_string();
+
+    let norm_album_artist = album_artist.trim().to_lowercase();
+    let is_generic = norm_album_artist == "various artists"
+        || norm_album_artist == "various"
+        || norm_album_artist == "soundtrack"
+        || norm_album_artist.is_empty();
+
+    if !is_generic && count_artist_separators(album_artist) > count_artist_separators(&resolved) {
+        resolved = album_artist.trim().to_string();
+    }
+
+    let sub = subtitle.trim();
+    if !sub.is_empty() && !resolved.to_lowercase().contains(&sub.to_lowercase()) {
+        let sub_clean = sub
+            .strip_prefix("feat. ")
+            .or_else(|| sub.strip_prefix("feat "))
+            .or_else(|| sub.strip_prefix("ft. "))
+            .or_else(|| sub.strip_prefix("with "))
+            .unwrap_or(sub);
+        if !resolved.to_lowercase().contains(&sub_clean.to_lowercase()) {
+            resolved = format!("{resolved} feat. {sub_clean}");
+        }
+    }
+
+    if let Some(featured) = extract_featured_from_title(title)
+        && !resolved.to_lowercase().contains(&featured.to_lowercase())
+    {
+        resolved = format!("{resolved} feat. {featured}");
+    }
+
+    if resolved.is_empty() {
+        album_artist.trim().to_string()
+    } else {
+        resolved
+    }
+}
+
+pub(crate) fn count_artist_separators(s: &str) -> usize {
+    s.chars()
+        .filter(|c| *c == ',' || *c == '&' || *c == '/')
+        .count()
+}
+
+pub(crate) fn extract_featured_from_title(title: &str) -> Option<String> {
+    for open_char in ['(', '['] {
+        if let Some(start) = title.find(open_char) {
+            let sub = &title[start + 1..];
+            for marker in ["feat. ", "feat ", "ft. ", "ft ", "with "] {
+                if let Some(pos) = sub.to_lowercase().find(marker) {
+                    let after = &sub[pos + marker.len()..];
+                    let end = after.find(&[')', ']'][..]).unwrap_or(after.len());
+                    let feat = after[..end].trim();
+                    if !feat.is_empty() {
+                        return Some(feat.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 impl Drop for TidalMedia {
@@ -333,5 +395,43 @@ mod tests {
             artwork_url: Some("http://url".into()),
         };
         assert_eq!(t1.key(), t2.key());
+    }
+
+    #[test]
+    fn multi_artist_resolved_from_album_artist_when_more_complete() {
+        let artist = "Lil Yachty";
+        let album_artist = "Lil Yachty, Veeze, Babyface Ray";
+        let resolved = resolve_display_artist(artist, album_artist, "", "Sorry Not Sorry");
+        assert_eq!(resolved, "Lil Yachty, Veeze, Babyface Ray");
+    }
+
+    #[test]
+    fn multi_artist_resolved_from_title_when_featured() {
+        let artist = "Lil Yachty";
+        let album_artist = "Lil Yachty";
+        let resolved = resolve_display_artist(
+            artist,
+            album_artist,
+            "",
+            "Sorry Not Sorry (feat. Veeze & Babyface Ray)",
+        );
+        assert_eq!(resolved, "Lil Yachty feat. Veeze & Babyface Ray");
+    }
+
+    #[test]
+    fn multi_artist_resolved_from_subtitle() {
+        let artist = "Artist 1";
+        let album_artist = "Artist 1";
+        let resolved =
+            resolve_display_artist(artist, album_artist, "feat. Artist 2, Artist 3", "Song");
+        assert_eq!(resolved, "Artist 1 feat. Artist 2, Artist 3");
+    }
+
+    #[test]
+    fn generic_compilation_album_artist_ignored() {
+        let artist = "Daft Punk";
+        let album_artist = "Various Artists";
+        let resolved = resolve_display_artist(artist, album_artist, "", "Get Lucky");
+        assert_eq!(resolved, "Daft Punk");
     }
 }

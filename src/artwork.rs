@@ -1,6 +1,9 @@
 use std::{
     num::NonZeroUsize,
-    sync::{Arc, mpsc::{SyncSender, sync_channel}},
+    sync::{
+        Arc,
+        mpsc::{SyncSender, sync_channel},
+    },
     thread::{Builder, JoinHandle},
     time::{Duration, Instant},
 };
@@ -16,26 +19,26 @@ const CACHE_CAPACITY: usize = 500;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArtworkRequest {
-    pub key: TrackKey,
-    pub title: String,
-    pub artist: String,
-    pub album: String,
+pub(crate) struct ArtworkRequest {
+    pub(crate) key: TrackKey,
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArtworkResult {
-    pub key: TrackKey,
-    pub url: Option<String>,
+pub(crate) struct ArtworkResult {
+    pub(crate) key: TrackKey,
+    pub(crate) url: Option<String>,
 }
 
-pub struct ArtworkWorker {
+pub(crate) struct ArtworkWorker {
     request_tx: Option<SyncSender<ArtworkRequest>>,
     worker_handle: Option<JoinHandle<()>>,
 }
 
 impl ArtworkWorker {
-    pub fn spawn<F>(on_resolved: F) -> Result<Self>
+    pub(crate) fn spawn<F>(on_resolved: F) -> Result<Self>
     where
         F: Fn(ArtworkResult) + Send + Sync + 'static,
     {
@@ -71,7 +74,7 @@ impl ArtworkWorker {
         })
     }
 
-    pub fn request(&self, request: ArtworkRequest) -> bool {
+    pub(crate) fn request(&self, request: ArtworkRequest) -> bool {
         if let Some(tx) = &self.request_tx {
             tx.try_send(request).is_ok()
         } else {
@@ -96,14 +99,14 @@ struct SearchResponse {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SearchResult {
+pub(crate) struct SearchResult {
     #[serde(default)]
-    track_name: String,
+    pub(crate) track_name: String,
     #[serde(default)]
-    artist_name: String,
+    pub(crate) artist_name: String,
     #[serde(default)]
-    collection_name: String,
-    artwork_url100: Option<String>,
+    pub(crate) collection_name: String,
+    pub(crate) artwork_url100: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,15 +115,20 @@ struct CacheEntry {
     inserted_at: Instant,
 }
 
-pub struct ArtworkResolver {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CacheLookup {
+    Hit(Option<String>),
+    Miss,
+}
+
+pub(crate) struct ArtworkResolver {
     client: Client,
     cache: LruCache<TrackKey, CacheEntry>,
 }
 
 impl ArtworkResolver {
-    pub fn new() -> Result<Self> {
-        let capacity = NonZeroUsize::new(CACHE_CAPACITY)
-            .expect("CACHE_CAPACITY must be non-zero");
+    pub(crate) fn new() -> Result<Self> {
+        let capacity = NonZeroUsize::new(CACHE_CAPACITY).expect("CACHE_CAPACITY must be non-zero");
         Ok(Self {
             client: Client::builder()
                 .user_agent(concat!("tidal-discord-rpc/", env!("CARGO_PKG_VERSION")))
@@ -131,7 +139,7 @@ impl ArtworkResolver {
     }
 
     #[cfg(test)]
-    pub fn with_capacity(capacity: usize) -> Result<Self> {
+    pub(crate) fn with_capacity(capacity: usize) -> Result<Self> {
         let cap = NonZeroUsize::new(capacity).expect("capacity must be non-zero");
         Ok(Self {
             client: Client::builder()
@@ -142,7 +150,7 @@ impl ArtworkResolver {
         })
     }
 
-    pub fn insert_cached(&mut self, key: TrackKey, url: Option<String>) {
+    pub(crate) fn insert_cached(&mut self, key: TrackKey, url: Option<String>) {
         self.cache.put(
             key,
             CacheEntry {
@@ -152,33 +160,57 @@ impl ArtworkResolver {
         );
     }
 
-    pub fn get_cached(&mut self, key: &TrackKey) -> Option<Option<String>> {
+    pub(crate) fn get_cached(&mut self, key: &TrackKey) -> CacheLookup {
         if let Some(entry) = self.cache.get(key) {
             if let Some(url) = &entry.url {
-                return Some(Some(url.clone()));
+                return CacheLookup::Hit(Some(url.clone()));
             }
             if entry.inserted_at.elapsed() < NEGATIVE_CACHE_TTL {
-                return Some(None);
+                return CacheLookup::Hit(None);
             }
         }
-        None
+        CacheLookup::Miss
     }
 
     #[cfg(test)]
-    pub fn cache_len(&self) -> usize {
+    pub(crate) fn cache_len(&self) -> usize {
         self.cache.len()
     }
 
     pub(crate) fn lookup(&self, track: &Track) -> Result<Option<String>> {
-        let query = format!("{} {} {}", track.title, track.artist, track.album);
+        let clean = clean_title(&track.title);
+        let primary = primary_artist(&track.artist);
+
+        let mut terms = vec![format!("{clean} {primary}")];
+        let full_artist_term = format!("{clean} {}", track.artist);
+        if !terms.contains(&full_artist_term) {
+            terms.push(full_artist_term);
+        }
+        let raw_term = format!("{} {}", track.title, track.artist);
+        if !terms.contains(&raw_term) {
+            terms.push(raw_term);
+        }
+        if !track.album.trim().is_empty() {
+            let album_term = format!("{clean} {}", track.album);
+            if !terms.contains(&album_term) {
+                terms.push(album_term);
+            }
+        }
+
+        for term in terms {
+            if let Some(url) = self.search_and_score(&term, track)? {
+                return Ok(Some(url));
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn search_and_score(&self, term: &str, track: &Track) -> Result<Option<String>> {
         let response = self
             .client
             .get("https://itunes.apple.com/search")
-            .query(&[
-                ("term", query.as_str()),
-                ("entity", "song"),
-                ("limit", "10"),
-            ])
+            .query(&[("term", term), ("entity", "song"), ("limit", "10")])
             .send()?
             .error_for_status()?
             .json::<SearchResponse>()?;
@@ -193,8 +225,43 @@ impl ArtworkResolver {
             .filter(|(score, _)| *score >= 8)
             .max_by_key(|(score, _)| *score);
 
-        Ok(best.map(|(_, url)| high_resolution(url)))
+        Ok(best.map(|(_, url)| high_resolution(&url)))
     }
+}
+
+pub(crate) fn clean_title(title: &str) -> String {
+    let mut clean = title.to_string();
+    while let Some(start) = clean.find('(') {
+        if let Some(end) = clean[start..].find(')') {
+            clean.replace_range(start..=(start + end), " ");
+        } else {
+            break;
+        }
+    }
+    while let Some(start) = clean.find('[') {
+        if let Some(end) = clean[start..].find(']') {
+            clean.replace_range(start..=(start + end), " ");
+        } else {
+            break;
+        }
+    }
+    if let Some((base, _)) = clean.split_once(" - ") {
+        clean = base.to_string();
+    }
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn primary_artist(artist: &str) -> String {
+    let separators = [
+        ",", "&", " feat. ", " feat ", " ft. ", " ft ", "/", " x ", " + ", " with ",
+    ];
+    let mut first = artist;
+    for sep in separators {
+        if let Some((head, _)) = first.split_once(sep) {
+            first = head.trim();
+        }
+    }
+    first.to_string()
 }
 
 fn normalize(value: &str) -> String {
@@ -205,39 +272,57 @@ fn normalize(value: &str) -> String {
         .collect()
 }
 
-fn artist_compatible(track_artist: &str, candidate_artist: &str) -> bool {
-    let norm_track = normalize(track_artist);
-    let norm_cand = normalize(candidate_artist);
-    if norm_track.is_empty() || norm_cand.is_empty() {
+pub(crate) fn artist_compatible(
+    track_artist: &str,
+    track_title: &str,
+    cand_artist: &str,
+    cand_title: &str,
+) -> bool {
+    let track_tokens = extract_artist_tokens(track_artist, track_title);
+    let cand_tokens = extract_artist_tokens(cand_artist, cand_title);
+    if track_tokens.is_empty() || cand_tokens.is_empty() {
         return false;
     }
-    if norm_track == norm_cand {
-        return true;
-    }
+    track_tokens.iter().any(|token| cand_tokens.contains(token))
+}
 
+pub(crate) fn extract_artist_tokens(artist: &str, title: &str) -> Vec<String> {
+    let mut raw_parts = vec![artist.to_string()];
     let separators = [
-        ",", "&", " feat. ", " feat ", " ft. ", " ft ", "/", " x ", " + ", " with ",
+        ",", "&", " feat. ", " feat ", " ft. ", " ft ", "/", " x ", " + ", " with ", " vs ",
+        " vs. ",
     ];
-    let mut cand_parts = vec![candidate_artist];
     for sep in separators {
-        cand_parts = cand_parts.into_iter().flat_map(|p| p.split(sep)).collect();
+        raw_parts = raw_parts
+            .into_iter()
+            .flat_map(|p| {
+                p.split(sep)
+                    .map(str::trim)
+                    .map(String::from)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
     }
-    for part in cand_parts {
-        if normalize(part.trim()) == norm_track {
-            return true;
+    for open_char in ['(', '['] {
+        if let Some(idx) = title.find(open_char) {
+            let sub = &title[idx..];
+            for feat_marker in ["feat.", "feat ", "ft.", "ft ", "with "] {
+                if let Some(pos) = sub.to_lowercase().find(feat_marker) {
+                    let after = &sub[pos + feat_marker.len()..];
+                    let end = after.find(&[')', ']'][..]).unwrap_or(after.len());
+                    let feat_part = &after[..end];
+                    for p in feat_part.split(&[',', '&', '/'][..]) {
+                        raw_parts.push(p.trim().to_string());
+                    }
+                }
+            }
         }
     }
-
-    let mut track_parts = vec![track_artist];
-    for sep in separators {
-        track_parts = track_parts.into_iter().flat_map(|p| p.split(sep)).collect();
-    }
-    for part in track_parts {
-        if normalize(part.trim()) == norm_cand {
-            return true;
-        }
-    }
-    false
+    raw_parts
+        .into_iter()
+        .map(|p| normalize(&p))
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 fn album_compatible(track_album: &str, candidate_album: &str) -> bool {
@@ -268,12 +353,30 @@ fn album_compatible(track_album: &str, candidate_album: &str) -> bool {
     false
 }
 
-fn match_score(track: &Track, candidate: &SearchResult) -> u8 {
+pub(crate) fn match_score(track: &Track, candidate: &SearchResult) -> u8 {
     let mut score = 0;
-    if normalize(&track.title) == normalize(&candidate.track_name) {
+
+    let norm_track_title = normalize(&track.title);
+    let norm_cand_title = normalize(&candidate.track_name);
+    let clean_track_title = normalize(&clean_title(&track.title));
+    let clean_cand_title = normalize(&clean_title(&candidate.track_name));
+
+    if norm_track_title == norm_cand_title
+        || (!clean_track_title.is_empty() && clean_track_title == clean_cand_title)
+    {
         score += 6;
+    } else if (!clean_track_title.is_empty() && norm_cand_title.starts_with(&clean_track_title))
+        || (!clean_cand_title.is_empty() && norm_track_title.starts_with(&clean_cand_title))
+    {
+        score += 5;
     }
-    if artist_compatible(&track.artist, &candidate.artist_name) {
+
+    if artist_compatible(
+        &track.artist,
+        &track.title,
+        &candidate.artist_name,
+        &candidate.track_name,
+    ) {
         score += 4;
     }
     if album_compatible(&track.album, &candidate.collection_name) {
@@ -282,7 +385,7 @@ fn match_score(track: &Track, candidate: &SearchResult) -> u8 {
     score
 }
 
-fn high_resolution(url: String) -> String {
+fn high_resolution(url: &str) -> String {
     url.replace("/100x100bb.", "/600x600bb.")
 }
 
@@ -344,10 +447,46 @@ mod tests {
             collection_name: "Album".into(),
             artwork_url100: None,
         };
-        // Old compatible() would match "a" inside "daftpunk"!
-        // New artist_compatible correctly rejects "Daft Punk" for artist "A"
-        assert!(!artist_compatible(&track_a.artist, &candidate_daft.artist_name));
+        assert!(!artist_compatible(
+            &track_a.artist,
+            &track_a.title,
+            &candidate_daft.artist_name,
+            &candidate_daft.track_name,
+        ));
         assert!(match_score(&track_a, &candidate_daft) < 10);
+    }
+
+    #[test]
+    fn matches_song_with_featured_artists_in_title_and_artist() {
+        let track = Track {
+            title: "Sorry Not Sorry (feat. Veeze)".into(),
+            artist: "Lil Yachty".into(),
+            album: "Sorry Not Sorry - Single".into(),
+            state: PlaybackState::Playing,
+            position_ms: 0,
+            duration_ms: 1,
+            timeline_updated_unix_ms: 0,
+            artwork_url: None,
+        };
+        let candidate = SearchResult {
+            track_name: "Sorry Not Sorry".into(),
+            artist_name: "Lil Yachty & Veeze".into(),
+            collection_name: "Sorry Not Sorry - Single".into(),
+            artwork_url100: Some("http://example.com/cover.jpg".into()),
+        };
+        assert!(match_score(&track, &candidate) >= 8);
+    }
+
+    #[test]
+    fn clean_title_strips_brackets_and_suffixes() {
+        assert_eq!(
+            clean_title("Sorry Not Sorry (feat. Veeze)"),
+            "Sorry Not Sorry"
+        );
+        assert_eq!(
+            clean_title("Track Name [Deluxe Edition] - Remastered 2021"),
+            "Track Name"
+        );
     }
 
     #[test]
@@ -382,14 +521,23 @@ mod tests {
         assert_eq!(resolver.cache_len(), 2);
 
         // Access k1 so k2 becomes LRU
-        assert_eq!(resolver.get_cached(&k1), Some(Some("url1".into())));
+        assert_eq!(
+            resolver.get_cached(&k1),
+            CacheLookup::Hit(Some("url1".into()))
+        );
 
         // Insert k3 -> should evict k2
         resolver.insert_cached(k3.clone(), Some("url3".into()));
         assert_eq!(resolver.cache_len(), 2);
-        assert_eq!(resolver.get_cached(&k1), Some(Some("url1".into())));
-        assert_eq!(resolver.get_cached(&k2), None); // evicted!
-        assert_eq!(resolver.get_cached(&k3), Some(Some("url3".into())));
+        assert_eq!(
+            resolver.get_cached(&k1),
+            CacheLookup::Hit(Some("url1".into()))
+        );
+        assert_eq!(resolver.get_cached(&k2), CacheLookup::Miss); // evicted!
+        assert_eq!(
+            resolver.get_cached(&k3),
+            CacheLookup::Hit(Some("url3".into()))
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use artwork::{ArtworkRequest, ArtworkResolver, ArtworkResult, ArtworkWorker};
+use artwork::{ArtworkRequest, ArtworkResolver, ArtworkResult, ArtworkWorker, CacheLookup};
 use discord::DiscordPresence;
 use media::{MediaEvent, PlaybackState, TidalMedia, Track, TrackKey};
 use tray_icon::{
@@ -36,7 +36,7 @@ thread_local! {
 }
 
 #[derive(Debug)]
-pub enum AppEvent {
+pub(crate) enum AppEvent {
     Media(MediaEvent),
     ArtworkResolved(ArtworkResult),
     PresenceToggled(bool),
@@ -102,6 +102,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn run_rpc(
     running: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
@@ -125,7 +126,7 @@ fn run_rpc(
     })
     .context("could not access Windows media sessions")?;
 
-    let artwork_tx = event_tx.clone();
+    let artwork_tx = event_tx;
     let artwork_worker = ArtworkWorker::spawn(move |result| {
         let _ = artwork_tx.try_send(AppEvent::ArtworkResolved(result));
     })
@@ -157,9 +158,7 @@ fn run_rpc(
 
     while running.load(Ordering::Relaxed) {
         let timeout = match (&current_track, is_enabled) {
-            (Some(track), true) if track.state == PlaybackState::Playing => {
-                Some(RESYNC_INTERVAL)
-            }
+            (Some(track), true) if track.state == PlaybackState::Playing => Some(RESYNC_INTERVAL),
             _ => None,
         };
 
@@ -201,7 +200,8 @@ fn run_rpc(
                         need_media_refresh = true;
                     }
                 }
-                AppEvent::Media(_) => {
+                AppEvent::Media(event) => {
+                    let _ = event;
                     if is_enabled {
                         need_media_refresh = true;
                     }
@@ -268,13 +268,13 @@ fn resolve_artwork(
 ) {
     let key = track.key();
     match resolver.get_cached(&key) {
-        Some(cached_url) => {
+        CacheLookup::Hit(cached_url) => {
             track.artwork_url = cached_url;
             if inflight.as_ref() == Some(&key) {
                 *inflight = None;
             }
         }
-        None => {
+        CacheLookup::Miss => {
             track.artwork_url = None;
             if inflight.as_ref() != Some(&key) {
                 *inflight = Some(key.clone());

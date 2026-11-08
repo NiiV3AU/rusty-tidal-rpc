@@ -10,23 +10,23 @@ use crate::media::{PlaybackState, Track};
 const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TrackMetadataKey {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub duration_ms: i64,
-    pub artwork_url: Option<String>,
+pub(crate) struct TrackMetadataKey {
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: String,
+    pub(crate) duration_ms: i64,
+    pub(crate) artwork_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PresenceSnapshot {
-    pub metadata: TrackMetadataKey,
-    pub state: PlaybackState,
-    pub paused_position_sec: Option<i64>,
+pub(crate) struct PresenceSnapshot {
+    pub(crate) metadata: TrackMetadataKey,
+    pub(crate) state: PlaybackState,
+    pub(crate) paused_position_sec: Option<i64>,
 }
 
 impl PresenceSnapshot {
-    pub fn from_track(track: &Track, now_ms: i64) -> Self {
+    pub(crate) fn from_track(track: &Track, now_ms: i64) -> Self {
         let position_ms = track.effective_position_ms(now_ms);
         Self {
             metadata: TrackMetadataKey {
@@ -45,7 +45,7 @@ impl PresenceSnapshot {
     }
 }
 
-pub struct DiscordPresence {
+pub(crate) struct DiscordPresence {
     client: DiscordIpcClient,
     connected: bool,
     last_snapshot: Option<PresenceSnapshot>,
@@ -53,7 +53,7 @@ pub struct DiscordPresence {
 }
 
 impl DiscordPresence {
-    pub fn new(app_id: String) -> Self {
+    pub(crate) fn new(app_id: String) -> Self {
         Self {
             client: DiscordIpcClient::new(app_id),
             connected: false,
@@ -62,7 +62,7 @@ impl DiscordPresence {
         }
     }
 
-    pub fn should_update(&self, snapshot: &PresenceSnapshot, now: SystemTime) -> bool {
+    pub(crate) fn should_update(&self, snapshot: &PresenceSnapshot, now: SystemTime) -> bool {
         let state_or_track_changed = match &self.last_snapshot {
             Some(last) => last != snapshot,
             None => true,
@@ -75,12 +75,16 @@ impl DiscordPresence {
     }
 
     #[cfg(test)]
-    pub fn set_last_snapshot_for_test(&mut self, snapshot: PresenceSnapshot, update_time: SystemTime) {
+    pub(crate) fn set_last_snapshot_for_test(
+        &mut self,
+        snapshot: PresenceSnapshot,
+        update_time: SystemTime,
+    ) {
         self.last_snapshot = Some(snapshot);
         self.last_update = update_time;
     }
 
-    pub fn publish(&mut self, track: &Track) {
+    pub(crate) fn publish(&mut self, track: &Track) {
         let now = SystemTime::now();
         let now_ms = unix_ms(now);
         let snapshot = PresenceSnapshot::from_track(track, now_ms);
@@ -144,7 +148,7 @@ impl DiscordPresence {
         self.last_update = now;
     }
 
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         if self.connected && self.last_snapshot.is_some() {
             if self.client.clear_activity().is_err() {
                 self.connected = false;
@@ -183,12 +187,13 @@ fn truncate(value: &str, max_chars: usize) -> String {
 }
 
 fn percent_encode(value: &str) -> String {
+    use std::fmt::Write;
     let mut output = String::new();
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             output.push(byte as char);
         } else {
-            output.push_str(&format!("%{byte:02X}"));
+            let _ = write!(output, "%{byte:02X}");
         }
     }
     output
