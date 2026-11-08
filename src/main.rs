@@ -2,6 +2,7 @@
 
 mod artwork;
 mod discord;
+mod instance;
 mod media;
 
 use std::{
@@ -44,6 +45,13 @@ pub(crate) enum AppEvent {
 }
 
 fn main() -> Result<()> {
+    let Some(_instance) = instance::SingleInstanceGuard::acquire(windows::core::w!(
+        "Global\\tidal-discord-rpc-single-instance"
+    )) else {
+        eprintln!("tidal-discord-rpc is already running; exiting duplicate instance.");
+        return Ok(());
+    };
+
     let running = Arc::new(AtomicBool::new(true));
     let enabled = Arc::new(AtomicBool::new(true));
 

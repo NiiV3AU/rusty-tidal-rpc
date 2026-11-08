@@ -19,6 +19,9 @@ windows = { version = "0.62", features = [
     "Foundation",
     "Globalization",
     "Media_Control",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_UI_WindowsAndMessaging",
 ] }
