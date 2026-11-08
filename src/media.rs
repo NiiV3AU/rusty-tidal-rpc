@@ -14,6 +14,13 @@ pub enum PlaybackState {
     Paused,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TrackKey {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Track {
     pub title: String,
@@ -27,6 +34,14 @@ pub struct Track {
 }
 
 impl Track {
+    pub fn key(&self) -> TrackKey {
+        TrackKey {
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+        }
+    }
+
     pub fn effective_position_ms(&self, now_ms: i64) -> i64 {
         let elapsed = if self.state == PlaybackState::Playing {
             (now_ms - self.timeline_updated_unix_ms).max(0)
@@ -34,10 +49,6 @@ impl Track {
             0
         };
         (self.position_ms + elapsed).clamp(0, self.duration_ms.max(0))
-    }
-
-    pub fn identity(&self) -> String {
-        format!("{}\u{1f}{}\u{1f}{}", self.title, self.artist, self.album)
     }
 }
 

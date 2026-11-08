@@ -5,6 +5,7 @@ mod discord;
 mod media;
 
 use std::{
+    cell::RefCell,
     env,
     sync::{
         Arc,
@@ -29,6 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const DEFAULT_DISCORD_APP_ID: &str = "584458858731405315";
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+thread_local! {
+    static ENABLED_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
+}
+
 fn main() -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let enabled = Arc::new(AtomicBool::new(true));
@@ -48,6 +53,7 @@ fn main() -> Result<()> {
         true,
         None,
     );
+    ENABLED_ITEM.with(|cell| *cell.borrow_mut() = Some(enabled_item.clone()));
     let exit_item = MenuItem::with_id("exit", "Exit", true, None);
     let menu = Menu::with_items(&[&enabled_item, &exit_item])?;
     let _tray = TrayIconBuilder::new()
@@ -60,7 +66,12 @@ fn main() -> Result<()> {
     let menu_enabled = Arc::clone(&enabled);
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.0.as_str() {
         "presence-enabled" => {
-            menu_enabled.fetch_xor(true, Ordering::SeqCst);
+            let next = menu_enabled.fetch_xor(true, Ordering::SeqCst) ^ true;
+            ENABLED_ITEM.with(|cell| {
+                if let Some(item) = cell.borrow().as_ref() {
+                    item.set_checked(next);
+                }
+            });
         }
         "exit" => {
             menu_running.store(false, Ordering::SeqCst);

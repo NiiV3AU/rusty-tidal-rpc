@@ -9,10 +9,46 @@ use crate::media::{PlaybackState, Track};
 
 const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackMetadataKey {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: i64,
+    pub artwork_url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PresenceSnapshot {
+    pub metadata: TrackMetadataKey,
+    pub state: PlaybackState,
+    pub paused_position_sec: Option<i64>,
+}
+
+impl PresenceSnapshot {
+    pub fn from_track(track: &Track, now_ms: i64) -> Self {
+        let position_ms = track.effective_position_ms(now_ms);
+        Self {
+            metadata: TrackMetadataKey {
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                album: track.album.clone(),
+                duration_ms: track.duration_ms,
+                artwork_url: track.artwork_url.clone(),
+            },
+            state: track.state,
+            paused_position_sec: match track.state {
+                PlaybackState::Paused => Some(position_ms / 1_000),
+                PlaybackState::Playing => None,
+            },
+        }
+    }
+}
+
 pub struct DiscordPresence {
     client: DiscordIpcClient,
     connected: bool,
-    last_signature: String,
+    last_snapshot: Option<PresenceSnapshot>,
     last_update: SystemTime,
 }
 
@@ -21,36 +57,42 @@ impl DiscordPresence {
         Self {
             client: DiscordIpcClient::new(app_id),
             connected: false,
-            last_signature: String::new(),
+            last_snapshot: None,
             last_update: UNIX_EPOCH,
         }
+    }
+
+    pub fn should_update(&self, snapshot: &PresenceSnapshot, now: SystemTime) -> bool {
+        let state_or_track_changed = match &self.last_snapshot {
+            Some(last) => last != snapshot,
+            None => true,
+        };
+
+        let needs_resync = snapshot.state == PlaybackState::Playing
+            && now.duration_since(self.last_update).unwrap_or_default() >= RESYNC_INTERVAL;
+
+        state_or_track_changed || needs_resync
+    }
+
+    #[cfg(test)]
+    pub fn set_last_snapshot_for_test(&mut self, snapshot: PresenceSnapshot, update_time: SystemTime) {
+        self.last_snapshot = Some(snapshot);
+        self.last_update = update_time;
     }
 
     pub fn publish(&mut self, track: &Track) {
         let now = SystemTime::now();
         let now_ms = unix_ms(now);
-        let position_ms = track.effective_position_ms(now_ms);
-        let signature = format!(
-            "{}|{:?}|{}|{}",
-            track.identity(),
-            track.state,
-            position_ms / 1_000,
-            track.artwork_url.as_deref().unwrap_or_default()
-        );
-        let needs_resync = track.state == PlaybackState::Playing
-            && now.duration_since(self.last_update).unwrap_or_default() >= RESYNC_INTERVAL;
-        let state_changed = signature_without_live_position(&signature)
-            != signature_without_live_position(&self.last_signature);
-        let paused_position_changed =
-            track.state == PlaybackState::Paused && signature != self.last_signature;
+        let snapshot = PresenceSnapshot::from_track(track, now_ms);
 
-        if !state_changed && !paused_position_changed && !needs_resync {
+        if !self.should_update(&snapshot, now) {
             return;
         }
         if !self.ensure_connected() {
             return;
         }
 
+        let position_ms = track.effective_position_ms(now_ms);
         let progress = format_duration(position_ms);
         let duration = format_duration(track.duration_ms);
         let state = match track.state {
@@ -98,16 +140,16 @@ impl DiscordPresence {
             self.connected = false;
             return;
         }
-        self.last_signature = signature;
+        self.last_snapshot = Some(snapshot);
         self.last_update = now;
     }
 
     pub fn clear(&mut self) {
-        if self.connected && !self.last_signature.is_empty() {
+        if self.connected && self.last_snapshot.is_some() {
             if self.client.clear_activity().is_err() {
                 self.connected = false;
             }
-            self.last_signature.clear();
+            self.last_snapshot = None;
         }
     }
 
@@ -140,14 +182,6 @@ fn truncate(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
-fn signature_without_live_position(signature: &str) -> String {
-    let mut parts = signature.split('|').collect::<Vec<_>>();
-    if parts.len() >= 3 {
-        parts[2] = "";
-    }
-    parts.join("|")
-}
-
 fn percent_encode(value: &str) -> String {
     let mut output = String::new();
     for byte in value.bytes() {
@@ -175,5 +209,80 @@ mod tests {
             percent_encode("Beyoncé & Jay-Z"),
             "Beyonc%C3%A9%20%26%20Jay-Z"
         );
+    }
+
+    #[test]
+    fn tracks_with_pipe_do_not_trigger_spurious_updates() {
+        let mut presence = DiscordPresence::new("test_app_id".into());
+        let track = Track {
+            title: "Intro | Live | Deluxe Edition".into(),
+            artist: "Band | Side Project".into(),
+            album: "Tour 2024 | Special".into(),
+            state: PlaybackState::Playing,
+            position_ms: 10_000,
+            duration_ms: 200_000,
+            timeline_updated_unix_ms: 1_000_000,
+            artwork_url: Some("https://example.com/art.jpg".into()),
+        };
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let snap0 = PresenceSnapshot::from_track(&track, 1_000_000);
+        assert!(presence.should_update(&snap0, t0));
+
+        // Simulate having published snap0
+        presence.set_last_snapshot_for_test(snap0, t0);
+
+        // 2 seconds later: position advances, time advances by 2s
+        let t1 = t0 + Duration::from_secs(2);
+        let snap1 = PresenceSnapshot::from_track(&track, 1_002_000);
+
+        // Must NOT trigger an update (0% IPC spam!)
+        assert!(!presence.should_update(&snap1, t1));
+
+        // 16 seconds later: resync heartbeat triggers
+        let t2 = t0 + Duration::from_secs(16);
+        let snap2 = PresenceSnapshot::from_track(&track, 1_016_000);
+        assert!(presence.should_update(&snap2, t2));
+    }
+
+    #[test]
+    fn state_change_and_artwork_update_trigger_immediate_publish() {
+        let mut presence = DiscordPresence::new("test_app_id".into());
+        let mut track = Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            state: PlaybackState::Playing,
+            position_ms: 10_000,
+            duration_ms: 200_000,
+            timeline_updated_unix_ms: 1_000_000,
+            artwork_url: None,
+        };
+
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let snap0 = PresenceSnapshot::from_track(&track, 1_000_000);
+        presence.set_last_snapshot_for_test(snap0, t0);
+
+        // Cover art arrives
+        track.artwork_url = Some("https://example.com/cover.jpg".into());
+        let snap_art = PresenceSnapshot::from_track(&track, 1_001_000);
+        assert!(presence.should_update(&snap_art, t0 + Duration::from_secs(1)));
+        presence.set_last_snapshot_for_test(snap_art, t0 + Duration::from_secs(1));
+
+        // Track is paused at second 12
+        track.state = PlaybackState::Paused;
+        track.position_ms = 12_000;
+        let snap_paused = PresenceSnapshot::from_track(&track, 1_002_000);
+        assert!(presence.should_update(&snap_paused, t0 + Duration::from_secs(2)));
+        presence.set_last_snapshot_for_test(snap_paused, t0 + Duration::from_secs(2));
+
+        // Remains paused at same second: should NOT update
+        let snap_paused_still = PresenceSnapshot::from_track(&track, 1_004_000);
+        assert!(!presence.should_update(&snap_paused_still, t0 + Duration::from_secs(4)));
+
+        // User scrubs while paused to second 45: should update
+        track.position_ms = 45_000;
+        let snap_paused_scrub = PresenceSnapshot::from_track(&track, 1_005_000);
+        assert!(presence.should_update(&snap_paused_scrub, t0 + Duration::from_secs(5)));
     }
 }
