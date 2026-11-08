@@ -55,7 +55,8 @@ fn main() -> Result<()> {
     };
 
     let running = Arc::new(AtomicBool::new(true));
-    let enabled = Arc::new(AtomicBool::new(true));
+    let initial_enabled = config::load_presence_enabled();
+    let enabled = Arc::new(AtomicBool::new(initial_enabled));
 
     let (event_tx, event_rx) = sync_channel::<AppEvent>(64);
 
@@ -72,7 +73,7 @@ fn main() -> Result<()> {
         "presence-enabled",
         "Discord presence enabled",
         true,
-        true,
+        initial_enabled,
         None,
     );
     ENABLED_ITEM.with(|cell| *cell.borrow_mut() = Some(enabled_item.clone()));
@@ -106,6 +107,7 @@ fn main() -> Result<()> {
                     item.set_checked(next);
                 }
             });
+            let _ = config::save_presence_enabled(next);
             let _ = menu_tx.try_send(AppEvent::PresenceToggled(next));
         }
         "autostart" => {
