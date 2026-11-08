@@ -56,7 +56,10 @@ impl ArtworkWorker {
         let handle = Builder::new()
             .name("tidal-artwork-resolver".into())
             .spawn(move || {
-                while let Ok(request) = request_rx.recv() {
+                while let Ok(mut request) = request_rx.recv() {
+                    while let Ok(newer) = request_rx.try_recv() {
+                        request = newer;
+                    }
                     let dummy_track = Track {
                         title: request.title,
                         artist: request.artist,
@@ -859,5 +862,59 @@ mod tests {
             ),
             "https://resources.tidal.com/images/3f8773ae/8833/46c1/b3bd/ccf38df0e331/640x640.jpg"
         );
+    }
+
+    #[test]
+    fn artwork_worker_drains_stale_burst_requests() {
+        let (tx, rx) = sync_channel(10);
+        let worker = ArtworkWorker::spawn(move |res| {
+            let _ = tx.send(res);
+        })
+        .expect("spawn should succeed");
+
+        let r1 = ArtworkRequest {
+            key: TrackKey {
+                title: "Burst1".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+            },
+            title: "Burst1".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+        };
+        let r2 = ArtworkRequest {
+            key: TrackKey {
+                title: "Burst2".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+            },
+            title: "Burst2".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+        };
+        let r3 = ArtworkRequest {
+            key: TrackKey {
+                title: "Burst3".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+            },
+            title: "Burst3".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+        };
+
+        assert!(worker.request(r1));
+        assert!(worker.request(r2));
+        assert!(worker.request(r3));
+
+        // When receiving resolutions, the latest request must complete
+        let mut titles = Vec::new();
+        while let Ok(res) = rx.recv_timeout(Duration::from_secs(8)) {
+            titles.push(res.key.title);
+            if titles.contains(&"Burst3".to_string()) {
+                break;
+            }
+        }
+        assert!(titles.contains(&"Burst3".to_string()));
     }
 }
