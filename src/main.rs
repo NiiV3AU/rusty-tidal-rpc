@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod artwork;
+mod config;
 mod discord;
 mod instance;
 mod media;
@@ -34,6 +35,7 @@ const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
 
 thread_local! {
     static ENABLED_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
+    static AUTOSTART_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
 }
 
 #[derive(Debug)]
@@ -74,8 +76,19 @@ fn main() -> Result<()> {
         None,
     );
     ENABLED_ITEM.with(|cell| *cell.borrow_mut() = Some(enabled_item.clone()));
+
+    let autostart_enabled = config::is_autostart_enabled();
+    let autostart_item = CheckMenuItem::with_id(
+        "autostart",
+        "Start with Windows",
+        true,
+        autostart_enabled,
+        None,
+    );
+    AUTOSTART_ITEM.with(|cell| *cell.borrow_mut() = Some(autostart_item.clone()));
+
     let exit_item = MenuItem::with_id("exit", "Exit", true, None);
-    let menu = Menu::with_items(&[&enabled_item, &exit_item])?;
+    let menu = Menu::with_items(&[&enabled_item, &autostart_item, &exit_item])?;
     let _tray = TrayIconBuilder::new()
         .with_tooltip("TIDAL Discord RPC")
         .with_icon(tidal_icon()?)
@@ -94,6 +107,16 @@ fn main() -> Result<()> {
                 }
             });
             let _ = menu_tx.try_send(AppEvent::PresenceToggled(next));
+        }
+        "autostart" => {
+            let next = !config::is_autostart_enabled();
+            if config::set_autostart(next).is_ok() {
+                AUTOSTART_ITEM.with(|cell| {
+                    if let Some(item) = cell.borrow().as_ref() {
+                        item.set_checked(next);
+                    }
+                });
+            }
         }
         "exit" => {
             menu_running.store(false, Ordering::SeqCst);
