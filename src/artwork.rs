@@ -17,6 +17,13 @@ use crate::media::{PlaybackState, Track, TrackKey};
 
 const CACHE_CAPACITY: usize = 500;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+const TIDAL_WEB_TOKEN: &str = "CzET4vdadNUFQ5JU";
+
+fn system_country_code() -> String {
+    windows::Globalization::GeographicRegion::new()
+        .and_then(|region| region.CodeTwoLetter())
+        .map_or_else(|_| "US".to_string(), |code| code.to_string())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ArtworkRequest {
@@ -60,7 +67,7 @@ impl ArtworkWorker {
                         timeline_updated_unix_ms: 0,
                         artwork_url: None,
                     };
-                    let url = resolver.lookup(&dummy_track).ok().flatten();
+                    let url = resolver.lookup(&dummy_track);
                     callback(ArtworkResult {
                         key: request.key,
                         url,
@@ -107,6 +114,69 @@ pub(crate) struct SearchResult {
     #[serde(default)]
     pub(crate) collection_name: String,
     pub(crate) artwork_url100: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DeezerResponse {
+    #[serde(default)]
+    data: Vec<DeezerTrack>,
+}
+
+#[derive(Deserialize)]
+struct DeezerTrack {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: Option<DeezerArtist>,
+    #[serde(default)]
+    album: Option<DeezerAlbum>,
+}
+
+#[derive(Deserialize)]
+struct DeezerArtist {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct DeezerAlbum {
+    #[serde(default)]
+    title: String,
+    cover_xl: Option<String>,
+    cover_big: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TidalResponse {
+    tracks: Option<TidalTracks>,
+}
+
+#[derive(Deserialize)]
+struct TidalTracks {
+    #[serde(default)]
+    items: Vec<TidalTrack>,
+}
+
+#[derive(Deserialize)]
+struct TidalTrack {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artists: Vec<TidalArtist>,
+    album: Option<TidalAlbum>,
+}
+
+#[derive(Deserialize)]
+struct TidalArtist {
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct TidalAlbum {
+    #[serde(default)]
+    title: String,
+    cover: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -177,7 +247,7 @@ impl ArtworkResolver {
         self.cache.len()
     }
 
-    pub(crate) fn lookup(&self, track: &Track) -> Result<Option<String>> {
+    pub(crate) fn lookup(&self, track: &Track) -> Option<String> {
         let clean = clean_title(&track.title);
         let primary = primary_artist(&track.artist);
 
@@ -197,20 +267,127 @@ impl ArtworkResolver {
             }
         }
 
-        for term in terms {
-            if let Some(url) = self.search_and_score(&term, track)? {
-                return Ok(Some(url));
+        let country = system_country_code();
+
+        // Tier 1: TIDAL Search API (exact catalog match for what is playing on TIDAL)
+        for term in &terms {
+            match self.search_tidal(term, track, &country) {
+                Ok(Some(url)) => return Some(url),
+                Ok(None) => {}
+                Err(_) => break,
             }
         }
 
-        Ok(None)
+        // Tier 2: Deezer API (broad catalog, covers indie/mixtapes/rap without auth tokens)
+        for term in &terms {
+            match self.search_deezer(term, track) {
+                Ok(Some(url)) => return Some(url),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+
+        // Tier 3: Apple Music / iTunes API (legacy fallback)
+        for term in &terms {
+            match self.search_itunes(term, track, &country) {
+                Ok(Some(url)) => return Some(url),
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+
+        None
     }
 
-    fn search_and_score(&self, term: &str, track: &Track) -> Result<Option<String>> {
+    fn search_tidal(
+        &self,
+        term: &str,
+        track: &Track,
+        country_code: &str,
+    ) -> Result<Option<String>> {
+        let response = self
+            .client
+            .get("https://api.tidal.com/v1/search")
+            .header("x-tidal-token", TIDAL_WEB_TOKEN)
+            .query(&[
+                ("query", term),
+                ("limit", "5"),
+                ("countryCode", country_code),
+            ])
+            .send()?
+            .error_for_status()?
+            .json::<TidalResponse>()?;
+
+        let Some(tracks) = response.tracks else {
+            return Ok(None);
+        };
+
+        let best = tracks
+            .items
+            .into_iter()
+            .filter_map(|candidate| {
+                let cand_artist = candidate
+                    .artists
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let cand_album = candidate.album.as_ref().map_or("", |a| a.title.as_str());
+                let score = score_candidate(track, &candidate.title, &cand_artist, cand_album);
+                let cover = candidate.album.and_then(|a| a.cover);
+                cover.map(|c| (score, c))
+            })
+            .filter(|(score, _)| *score >= 8)
+            .max_by_key(|(score, _)| *score);
+
+        Ok(best.map(|(_, cover)| {
+            format!(
+                "https://resources.tidal.com/images/{}/640x640.jpg",
+                cover.replace('-', "/")
+            )
+        }))
+    }
+
+    fn search_deezer(&self, term: &str, track: &Track) -> Result<Option<String>> {
+        let response = self
+            .client
+            .get("https://api.deezer.com/search")
+            .query(&[("q", term), ("limit", "10")])
+            .send()?
+            .error_for_status()?
+            .json::<DeezerResponse>()?;
+
+        let best = response
+            .data
+            .into_iter()
+            .filter_map(|candidate| {
+                let cand_artist = candidate.artist.as_ref().map_or("", |a| a.name.as_str());
+                let cand_album = candidate.album.as_ref().map_or("", |a| a.title.as_str());
+                let score = score_candidate(track, &candidate.title, cand_artist, cand_album);
+                let cover = candidate.album.and_then(|a| a.cover_xl.or(a.cover_big));
+                cover.map(|url| (score, url))
+            })
+            .filter(|(score, _)| *score >= 8)
+            .max_by_key(|(score, _)| *score);
+
+        Ok(best.map(|(_, url)| url))
+    }
+
+    fn search_itunes(
+        &self,
+        term: &str,
+        track: &Track,
+        country_code: &str,
+    ) -> Result<Option<String>> {
         let response = self
             .client
             .get("https://itunes.apple.com/search")
-            .query(&[("term", term), ("entity", "song"), ("limit", "10")])
+            .query(&[
+                ("term", term),
+                ("entity", "song"),
+                ("limit", "10"),
+                ("country", country_code),
+            ])
             .send()?
             .error_for_status()?
             .json::<SearchResponse>()?;
@@ -353,13 +530,18 @@ fn album_compatible(track_album: &str, candidate_album: &str) -> bool {
     false
 }
 
-pub(crate) fn match_score(track: &Track, candidate: &SearchResult) -> u8 {
+pub(crate) fn score_candidate(
+    track: &Track,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_album: &str,
+) -> u8 {
     let mut score = 0;
 
     let norm_track_title = normalize(&track.title);
-    let norm_cand_title = normalize(&candidate.track_name);
+    let norm_cand_title = normalize(cand_title);
     let clean_track_title = normalize(&clean_title(&track.title));
-    let clean_cand_title = normalize(&clean_title(&candidate.track_name));
+    let clean_cand_title = normalize(&clean_title(cand_title));
 
     if norm_track_title == norm_cand_title
         || (!clean_track_title.is_empty() && clean_track_title == clean_cand_title)
@@ -371,18 +553,22 @@ pub(crate) fn match_score(track: &Track, candidate: &SearchResult) -> u8 {
         score += 5;
     }
 
-    if artist_compatible(
-        &track.artist,
-        &track.title,
-        &candidate.artist_name,
-        &candidate.track_name,
-    ) {
+    if artist_compatible(&track.artist, &track.title, cand_artist, cand_title) {
         score += 4;
     }
-    if album_compatible(&track.album, &candidate.collection_name) {
+    if album_compatible(&track.album, cand_album) {
         score += 3;
     }
     score
+}
+
+pub(crate) fn match_score(track: &Track, candidate: &SearchResult) -> u8 {
+    score_candidate(
+        track,
+        &candidate.track_name,
+        &candidate.artist_name,
+        &candidate.collection_name,
+    )
 }
 
 fn high_resolution(url: &str) -> String {
@@ -550,5 +736,128 @@ mod tests {
 
         drop(worker);
         assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn matches_overseas_lucki_on_deezer_and_tidal() {
+        let track = Track {
+            title: "overseas".into(),
+            artist: "LUCKI".into(),
+            album: "Last Laugh [archive tape]".into(),
+            state: PlaybackState::Playing,
+            position_ms: 0,
+            duration_ms: 120_000,
+            timeline_updated_unix_ms: 0,
+            artwork_url: None,
+        };
+
+        // Deezer candidate
+        let score_dz = score_candidate(&track, "overseas", "Lucki", "Last Laugh [archive tape]");
+        assert!(score_dz >= 8, "Deezer score was {score_dz}");
+
+        // Tidal candidate
+        let score_td = score_candidate(&track, "overseas", "LUCKI", "Last Laugh [archive tape]");
+        assert!(score_td >= 8, "Tidal score was {score_td}");
+    }
+
+    #[test]
+    fn matches_gangster_and_efendi_with_collaborators() {
+        let track = Track {
+            title: "gangster & efendi".into(),
+            artist: "CANEY030, Pashanim & Selim61".into(),
+            album: "gangster & efendi".into(),
+            state: PlaybackState::Playing,
+            position_ms: 0,
+            duration_ms: 163_000,
+            timeline_updated_unix_ms: 0,
+            artwork_url: None,
+        };
+
+        let score = score_candidate(
+            &track,
+            "gangster & efendi",
+            "CANEY030, Pashanim, Selim61",
+            "gangster & efendi",
+        );
+        assert!(score >= 8, "Score was {score}");
+    }
+
+    #[test]
+    fn matches_suv_freestyle_karamel19() {
+        let track = Track {
+            title: "SUV Freestyle".into(),
+            artist: "Karamel19".into(),
+            album: "SUV Freestyle".into(),
+            state: PlaybackState::Playing,
+            position_ms: 0,
+            duration_ms: 125_000,
+            timeline_updated_unix_ms: 0,
+            artwork_url: None,
+        };
+
+        let score = score_candidate(&track, "SUV Freestyle", "Karamel19", "SUV Freestyle");
+        assert!(score >= 8, "Score was {score}");
+    }
+
+    #[test]
+    fn deserializes_deezer_response() {
+        let json = r#"{
+            "data": [
+                {
+                    "title": "overseas",
+                    "artist": { "name": "Lucki" },
+                    "album": {
+                        "title": "Last Laugh [archive tape]",
+                        "cover_xl": "https://cdn-images.dzcdn.net/images/cover/582a0cc292c2e45fe73c8305945d54f4/1000x1000.jpg"
+                    }
+                }
+            ]
+        }"#;
+        let resp: DeezerResponse = serde_json::from_str(json).expect("should parse");
+        assert_eq!(resp.data.len(), 1);
+        assert_eq!(resp.data[0].title, "overseas");
+        assert_eq!(
+            resp.data[0]
+                .album
+                .as_ref()
+                .and_then(|a| a.cover_xl.as_deref()),
+            Some(
+                "https://cdn-images.dzcdn.net/images/cover/582a0cc292c2e45fe73c8305945d54f4/1000x1000.jpg"
+            )
+        );
+    }
+
+    #[test]
+    fn deserializes_tidal_response() {
+        let json = r#"{
+            "tracks": {
+                "items": [
+                    {
+                        "title": "gangster & efendi",
+                        "artists": [{ "name": "CANEY030" }, { "name": "Pashanim" }],
+                        "album": {
+                            "title": "gangster & efendi",
+                            "cover": "3f8773ae-8833-46c1-b3bd-ccf38df0e331"
+                        }
+                    }
+                ]
+            }
+        }"#;
+        let resp: TidalResponse = serde_json::from_str(json).expect("should parse");
+        let tracks = resp.tracks.expect("tracks should exist");
+        assert_eq!(tracks.items.len(), 1);
+        assert_eq!(tracks.items[0].title, "gangster & efendi");
+        let cover = tracks.items[0]
+            .album
+            .as_ref()
+            .and_then(|a| a.cover.as_deref())
+            .expect("cover should exist");
+        assert_eq!(
+            format!(
+                "https://resources.tidal.com/images/{}/640x640.jpg",
+                cover.replace('-', "/")
+            ),
+            "https://resources.tidal.com/images/3f8773ae/8833/46c1/b3bd/ccf38df0e331/640x640.jpg"
+        );
     }
 }

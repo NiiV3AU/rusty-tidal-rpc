@@ -1074,6 +1074,7 @@ dependencies = [
  "lru",
  "reqwest",
  "serde",
+ "serde_json",
  "tray-icon",
  "windows",
  "windows-future",
