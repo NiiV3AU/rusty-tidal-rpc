@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, thread, time::Duration};
 
 use anyhow::{Context, Result};
 use windows::Foundation::TypedEventHandler;
@@ -206,18 +206,49 @@ impl TidalMedia {
             return Ok(None);
         };
 
-        let state = match playback.PlaybackStatus()? {
+        let mut status = playback.PlaybackStatus()?;
+        if status == WinStatus::Changing {
+            for _ in 0..3 {
+                thread::sleep(Duration::from_millis(50));
+                if let Ok(info) = session.GetPlaybackInfo()
+                    && let Ok(new_status) = info.PlaybackStatus()
+                    && new_status != WinStatus::Changing
+                {
+                    status = new_status;
+                    break;
+                }
+            }
+        }
+
+        let state = match status {
             WinStatus::Playing => PlaybackState::Playing,
             WinStatus::Paused => PlaybackState::Paused,
             _ => return Ok(None),
         };
 
-        let properties = session.TryGetMediaPropertiesAsync()?.join()?;
-        let timeline = session.GetTimelineProperties()?;
-        let title = properties.Title()?.to_string();
+        let mut properties = session.TryGetMediaPropertiesAsync()?.join()?;
+        let mut title = properties.Title()?.to_string();
+        if title.trim().is_empty() {
+            for _ in 0..3 {
+                thread::sleep(Duration::from_millis(50));
+                if let Ok(async_op) = session.TryGetMediaPropertiesAsync()
+                    && let Ok(props) = async_op.join()
+                    && let Ok(t) = props.Title()
+                {
+                    let s = t.to_string();
+                    if !s.trim().is_empty() {
+                        title = s;
+                        properties = props;
+                        break;
+                    }
+                }
+            }
+        }
         if title.trim().is_empty() {
             return Ok(None);
         }
+
+        let timeline = session.GetTimelineProperties()?;
 
         let artist = properties.Artist()?.to_string();
         let album_artist = properties.AlbumArtist()?.to_string();

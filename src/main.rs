@@ -209,6 +209,9 @@ fn run_rpc(
 
         let mut events = Vec::new();
         if let Some(evt) = first_event {
+            if matches!(evt, AppEvent::Media(_)) {
+                thread::sleep(Duration::from_millis(100));
+            }
             events.push(evt);
         }
         while let Ok(extra) = event_rx.try_recv() {
