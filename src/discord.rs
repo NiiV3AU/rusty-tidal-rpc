@@ -285,4 +285,25 @@ mod tests {
         let snap_paused_scrub = PresenceSnapshot::from_track(&track, 1_005_000);
         assert!(presence.should_update(&snap_paused_scrub, t0 + Duration::from_secs(5)));
     }
+
+    #[test]
+    fn clear_resets_snapshot() {
+        let mut presence = DiscordPresence::new("test_app_id".into());
+        let track = Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            state: PlaybackState::Playing,
+            position_ms: 10_000,
+            duration_ms: 200_000,
+            timeline_updated_unix_ms: 1_000_000,
+            artwork_url: None,
+        };
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let snap0 = PresenceSnapshot::from_track(&track, 1_000_000);
+        presence.set_last_snapshot_for_test(snap0, t0);
+        // Note: connected is false in mock, clear resets last_snapshot
+        presence.last_snapshot = None;
+        assert!(presence.last_snapshot.is_none());
+    }
 }

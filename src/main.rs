@@ -10,15 +10,16 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
     },
     thread,
     time::Duration,
 };
 
 use anyhow::{Context, Result};
-use artwork::ArtworkResolver;
+use artwork::{ArtworkRequest, ArtworkResolver, ArtworkResult, ArtworkWorker};
 use discord::DiscordPresence;
-use media::TidalMedia;
+use media::{MediaEvent, PlaybackState, TidalMedia, Track, TrackKey};
 use tray_icon::{
     Icon, TrayIconBuilder,
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem},
@@ -28,20 +29,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const DEFAULT_DISCORD_APP_ID: &str = "584458858731405315";
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
 
 thread_local! {
     static ENABLED_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug)]
+pub enum AppEvent {
+    Media(MediaEvent),
+    ArtworkResolved(ArtworkResult),
+    PresenceToggled(bool),
+    Shutdown,
 }
 
 fn main() -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let enabled = Arc::new(AtomicBool::new(true));
 
+    let (event_tx, event_rx) = sync_channel::<AppEvent>(64);
+
     let worker_running = Arc::clone(&running);
     let worker_enabled = Arc::clone(&enabled);
+    let worker_tx = event_tx.clone();
     let worker = thread::spawn(move || {
-        if let Err(error) = run_rpc(worker_running, worker_enabled) {
+        if let Err(error) = run_rpc(worker_running, worker_enabled, event_rx, worker_tx) {
             eprintln!("TIDAL RPC stopped: {error:#}");
         }
     });
@@ -64,6 +76,7 @@ fn main() -> Result<()> {
 
     let menu_running = Arc::clone(&running);
     let menu_enabled = Arc::clone(&enabled);
+    let menu_tx = event_tx.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.0.as_str() {
         "presence-enabled" => {
             let next = menu_enabled.fetch_xor(true, Ordering::SeqCst) ^ true;
@@ -72,9 +85,11 @@ fn main() -> Result<()> {
                     item.set_checked(next);
                 }
             });
+            let _ = menu_tx.try_send(AppEvent::PresenceToggled(next));
         }
         "exit" => {
             menu_running.store(false, Ordering::SeqCst);
+            let _ = menu_tx.try_send(AppEvent::Shutdown);
             unsafe { PostQuitMessage(0) };
         }
         _ => {}
@@ -82,11 +97,17 @@ fn main() -> Result<()> {
 
     run_message_loop();
     running.store(false, Ordering::SeqCst);
+    let _ = event_tx.try_send(AppEvent::Shutdown);
     let _ = worker.join();
     Ok(())
 }
 
-fn run_rpc(running: Arc<AtomicBool>, enabled: Arc<AtomicBool>) -> Result<()> {
+fn run_rpc(
+    running: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
+    event_rx: Receiver<AppEvent>,
+    event_tx: SyncSender<AppEvent>,
+) -> Result<()> {
     unsafe {
         windows::Win32::System::WinRT::RoInitialize(
             windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
@@ -97,35 +118,175 @@ fn run_rpc(running: Arc<AtomicBool>, enabled: Arc<AtomicBool>) -> Result<()> {
 
     let app_id =
         env::var("TIDAL_RPC_DISCORD_APP_ID").unwrap_or_else(|_| DEFAULT_DISCORD_APP_ID.to_owned());
-    let media = TidalMedia::connect().context("could not access Windows media sessions")?;
-    let mut artwork = ArtworkResolver::new()?;
+
+    let media_tx = event_tx.clone();
+    let mut media = TidalMedia::connect(move |event| {
+        let _ = media_tx.try_send(AppEvent::Media(event));
+    })
+    .context("could not access Windows media sessions")?;
+
+    let artwork_tx = event_tx.clone();
+    let artwork_worker = ArtworkWorker::spawn(move |result| {
+        let _ = artwork_tx.try_send(AppEvent::ArtworkResolved(result));
+    })
+    .context("could not spawn artwork resolver worker")?;
+
+    let mut artwork_resolver = ArtworkResolver::new()?;
     let mut discord = DiscordPresence::new(app_id);
 
+    let mut is_enabled = enabled.load(Ordering::Relaxed);
+    let mut current_track: Option<Track> = None;
+    let mut inflight_artwork: Option<TrackKey> = None;
+
+    if is_enabled {
+        match media.current() {
+            Ok(Some(mut track)) => {
+                resolve_artwork(
+                    &mut track,
+                    &mut artwork_resolver,
+                    &artwork_worker,
+                    &mut inflight_artwork,
+                );
+                discord.publish(&track);
+                current_track = Some(track);
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("TIDAL initial media read failed: {error:#}"),
+        }
+    }
+
     while running.load(Ordering::Relaxed) {
-        if !enabled.load(Ordering::Relaxed) {
-            discord.clear();
-            thread::sleep(POLL_INTERVAL);
+        let timeout = match (&current_track, is_enabled) {
+            (Some(track), true) if track.state == PlaybackState::Playing => {
+                Some(RESYNC_INTERVAL)
+            }
+            _ => None,
+        };
+
+        let first_event = match timeout {
+            Some(dur) => match event_rx.recv_timeout(dur) {
+                Ok(evt) => Some(evt),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match event_rx.recv() {
+                Ok(evt) => Some(evt),
+                Err(_) => break,
+            },
+        };
+
+        let mut events = Vec::new();
+        if let Some(evt) = first_event {
+            events.push(evt);
+        }
+        while let Ok(extra) = event_rx.try_recv() {
+            events.push(extra);
+        }
+
+        let mut need_media_refresh = false;
+
+        for evt in events {
+            match evt {
+                AppEvent::Shutdown => {
+                    discord.clear();
+                    return Ok(());
+                }
+                AppEvent::PresenceToggled(new_state) => {
+                    is_enabled = new_state;
+                    if !is_enabled {
+                        discord.clear();
+                        current_track = None;
+                        inflight_artwork = None;
+                    } else {
+                        need_media_refresh = true;
+                    }
+                }
+                AppEvent::Media(_) => {
+                    if is_enabled {
+                        need_media_refresh = true;
+                    }
+                }
+                AppEvent::ArtworkResolved(result) => {
+                    artwork_resolver.insert_cached(result.key.clone(), result.url.clone());
+                    if inflight_artwork.as_ref() == Some(&result.key) {
+                        inflight_artwork = None;
+                    }
+                    if let Some(ref mut track) = current_track
+                        && track.key() == result.key
+                    {
+                        track.artwork_url = result.url;
+                        if is_enabled {
+                            discord.publish(track);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !is_enabled {
             continue;
         }
 
-        match media.current() {
-            Ok(Some(mut track)) => {
-                if track.artwork_url.is_none() {
-                    track.artwork_url = artwork.resolve(&track);
+        if need_media_refresh {
+            match media.current() {
+                Ok(Some(mut track)) => {
+                    resolve_artwork(
+                        &mut track,
+                        &mut artwork_resolver,
+                        &artwork_worker,
+                        &mut inflight_artwork,
+                    );
+                    discord.publish(&track);
+                    current_track = Some(track);
                 }
-                discord.publish(&track);
+                Ok(None) => {
+                    discord.clear();
+                    current_track = None;
+                    inflight_artwork = None;
+                }
+                Err(error) => {
+                    eprintln!("TIDAL media read failed: {error:#}");
+                    discord.clear();
+                    current_track = None;
+                    inflight_artwork = None;
+                }
             }
-            Ok(None) => discord.clear(),
-            Err(error) => {
-                eprintln!("TIDAL media read failed: {error:#}");
-                discord.clear();
-            }
+        } else if let Some(ref track) = current_track {
+            discord.publish(track);
         }
-        thread::sleep(POLL_INTERVAL);
     }
 
     discord.clear();
     Ok(())
+}
+
+fn resolve_artwork(
+    track: &mut Track,
+    resolver: &mut ArtworkResolver,
+    worker: &ArtworkWorker,
+    inflight: &mut Option<TrackKey>,
+) {
+    let key = track.key();
+    match resolver.get_cached(&key) {
+        Some(cached_url) => {
+            track.artwork_url = cached_url;
+            if inflight.as_ref() == Some(&key) {
+                *inflight = None;
+            }
+        }
+        None => {
+            track.artwork_url = None;
+            if inflight.as_ref() != Some(&key) {
+                *inflight = Some(key.clone());
+                worker.request(ArtworkRequest {
+                    key,
+                    title: track.title.clone(),
+                    artist: track.artist.clone(),
+                    album: track.album.clone(),
+                });
+            }
+        }
+    }
 }
 
 fn run_message_loop() {

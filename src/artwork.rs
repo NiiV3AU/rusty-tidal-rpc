@@ -1,5 +1,7 @@
 use std::{
     num::NonZeroUsize,
+    sync::{Arc, mpsc::{SyncSender, sync_channel}},
+    thread::{Builder, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -8,10 +10,84 @@ use lru::LruCache;
 use reqwest::blocking::Client;
 use serde::Deserialize;
 
-use crate::media::{Track, TrackKey};
+use crate::media::{PlaybackState, Track, TrackKey};
 
 const CACHE_CAPACITY: usize = 500;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtworkRequest {
+    pub key: TrackKey,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtworkResult {
+    pub key: TrackKey,
+    pub url: Option<String>,
+}
+
+pub struct ArtworkWorker {
+    request_tx: Option<SyncSender<ArtworkRequest>>,
+    worker_handle: Option<JoinHandle<()>>,
+}
+
+impl ArtworkWorker {
+    pub fn spawn<F>(on_resolved: F) -> Result<Self>
+    where
+        F: Fn(ArtworkResult) + Send + Sync + 'static,
+    {
+        let (request_tx, request_rx) = sync_channel::<ArtworkRequest>(32);
+        let resolver = ArtworkResolver::new()?;
+        let callback = Arc::new(on_resolved);
+
+        let handle = Builder::new()
+            .name("tidal-artwork-resolver".into())
+            .spawn(move || {
+                while let Ok(request) = request_rx.recv() {
+                    let dummy_track = Track {
+                        title: request.title,
+                        artist: request.artist,
+                        album: request.album,
+                        state: PlaybackState::Playing,
+                        position_ms: 0,
+                        duration_ms: 0,
+                        timeline_updated_unix_ms: 0,
+                        artwork_url: None,
+                    };
+                    let url = resolver.lookup(&dummy_track).ok().flatten();
+                    callback(ArtworkResult {
+                        key: request.key,
+                        url,
+                    });
+                }
+            })?;
+
+        Ok(Self {
+            request_tx: Some(request_tx),
+            worker_handle: Some(handle),
+        })
+    }
+
+    pub fn request(&self, request: ArtworkRequest) -> bool {
+        if let Some(tx) = &self.request_tx {
+            tx.try_send(request).is_ok()
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for ArtworkWorker {
+    fn drop(&mut self) {
+        drop(self.request_tx.take());
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
 
 #[derive(Deserialize)]
 struct SearchResponse {
@@ -66,29 +142,6 @@ impl ArtworkResolver {
         })
     }
 
-    pub fn resolve(&mut self, track: &Track) -> Option<String> {
-        let key = track.key();
-        if let Some(entry) = self.cache.get(&key) {
-            if let Some(url) = &entry.url {
-                return Some(url.clone());
-            }
-            if entry.inserted_at.elapsed() < NEGATIVE_CACHE_TTL {
-                return None;
-            }
-        }
-
-        let found = self.lookup(track).ok().flatten();
-        self.cache.put(
-            key,
-            CacheEntry {
-                url: found.clone(),
-                inserted_at: Instant::now(),
-            },
-        );
-        found
-    }
-
-    #[cfg(test)]
     pub fn insert_cached(&mut self, key: TrackKey, url: Option<String>) {
         self.cache.put(
             key,
@@ -99,9 +152,16 @@ impl ArtworkResolver {
         );
     }
 
-    #[cfg(test)]
     pub fn get_cached(&mut self, key: &TrackKey) -> Option<Option<String>> {
-        self.cache.get(key).map(|entry| entry.url.clone())
+        if let Some(entry) = self.cache.get(key) {
+            if let Some(url) = &entry.url {
+                return Some(Some(url.clone()));
+            }
+            if entry.inserted_at.elapsed() < NEGATIVE_CACHE_TTL {
+                return Some(None);
+            }
+        }
+        None
     }
 
     #[cfg(test)]
@@ -330,5 +390,17 @@ mod tests {
         assert_eq!(resolver.get_cached(&k1), Some(Some("url1".into())));
         assert_eq!(resolver.get_cached(&k2), None); // evicted!
         assert_eq!(resolver.get_cached(&k3), Some(Some("url3".into())));
+    }
+
+    #[test]
+    fn artwork_worker_spawns_and_handles_graceful_shutdown() {
+        let (tx, rx) = sync_channel(1);
+        let worker = ArtworkWorker::spawn(move |res| {
+            let _ = tx.send(res);
+        })
+        .expect("spawn should succeed");
+
+        drop(worker);
+        assert!(rx.recv().is_err());
     }
 }
