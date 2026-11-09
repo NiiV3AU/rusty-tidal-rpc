@@ -54,7 +54,7 @@ impl Track {
     }
 
     pub(crate) fn effective_position_ms(&self, now_ms: i64) -> i64 {
-        let elapsed = if self.state == PlaybackState::Playing {
+        let elapsed = if self.state == PlaybackState::Playing && self.timeline_updated_unix_ms > 0 {
             (now_ms - self.timeline_updated_unix_ms).max(0)
         } else {
             0
@@ -110,15 +110,11 @@ impl TidalMedia {
         let current_session = self.find_tidal_session()?;
         match (current_session, &self.active_session) {
             (Some(new_session), Some(existing)) => {
-                let new_id = new_session
-                    .SourceAppUserModelId()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let old_id = existing
-                    .SourceAppUserModelId()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                if new_id == old_id {
+                let is_alive = existing
+                    .GetPlaybackInfo()
+                    .and_then(|info| info.PlaybackStatus())
+                    .is_ok_and(|status| status != WinStatus::Closed);
+                if new_session == *existing && is_alive {
                     return Ok(false);
                 }
                 self.unregister_session();
@@ -183,16 +179,38 @@ impl TidalMedia {
 
     fn find_tidal_session(&self) -> Result<Option<GlobalSystemMediaTransportControlsSession>> {
         let sessions = self.manager.GetSessions()?;
+        let mut paused_session = None;
+        let mut first_session = None;
+
         for session in &sessions {
-            let source = session
-                .SourceAppUserModelId()?
-                .to_string()
-                .to_ascii_lowercase();
-            if source.contains("tidal") {
-                return Ok(Some(session));
+            let Ok(source_id) = session.SourceAppUserModelId() else {
+                continue;
+            };
+            if !source_id.to_string().to_ascii_lowercase().contains("tidal") {
+                continue;
+            }
+
+            let status = session
+                .GetPlaybackInfo()
+                .and_then(|info| info.PlaybackStatus())
+                .ok();
+
+            match status {
+                Some(WinStatus::Playing) => return Ok(Some(session)),
+                Some(WinStatus::Paused) => {
+                    if paused_session.is_none() {
+                        paused_session = Some(session);
+                    }
+                }
+                _ => {
+                    if first_session.is_none() {
+                        first_session = Some(session);
+                    }
+                }
             }
         }
-        Ok(None)
+
+        Ok(paused_session.or(first_session))
     }
 
     pub(crate) fn current(&mut self) -> Result<Option<Track>> {
@@ -223,6 +241,10 @@ impl TidalMedia {
         let state = match status {
             WinStatus::Playing => PlaybackState::Playing,
             WinStatus::Paused => PlaybackState::Paused,
+            WinStatus::Closed => {
+                self.unregister_session();
+                return Ok(None);
+            }
             _ => return Ok(None),
         };
 
@@ -249,6 +271,15 @@ impl TidalMedia {
         }
 
         let timeline = session.GetTimelineProperties()?;
+        let start_ms = (timeline.StartTime()?.Duration / TICKS_PER_MILLISECOND).max(0);
+        let position_ms = (timeline.Position()?.Duration / TICKS_PER_MILLISECOND - start_ms).max(0);
+        let duration_ms = (timeline.EndTime()?.Duration / TICKS_PER_MILLISECOND - start_ms).max(0);
+        let updated_ticks = timeline.LastUpdatedTime()?.UniversalTime;
+        let timeline_updated_unix_ms = if updated_ticks > 0 {
+            (updated_ticks / TICKS_PER_MILLISECOND - WINDOWS_TO_UNIX_EPOCH_MS).max(0)
+        } else {
+            0
+        };
 
         let artist = properties.Artist()?.to_string();
         let album_artist = properties.AlbumArtist()?.to_string();
@@ -264,14 +295,24 @@ impl TidalMedia {
             artist,
             album: properties.AlbumTitle()?.to_string(),
             state,
-            position_ms: timeline.Position()?.Duration / TICKS_PER_MILLISECOND,
-            duration_ms: timeline.EndTime()?.Duration / TICKS_PER_MILLISECOND,
-            timeline_updated_unix_ms: timeline.LastUpdatedTime()?.UniversalTime
-                / TICKS_PER_MILLISECOND
-                - WINDOWS_TO_UNIX_EPOCH_MS,
+            position_ms,
+            duration_ms,
+            timeline_updated_unix_ms,
             artwork_url: None,
         }))
     }
+}
+
+fn strip_feat_prefix(s: &str) -> &str {
+    const PREFIXES: [&str; 5] = ["feat. ", "feat ", "ft. ", "ft ", "with "];
+    for prefix in PREFIXES {
+        if s.get(..prefix.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
+        {
+            return s[prefix.len()..].trim_start();
+        }
+    }
+    s
 }
 
 pub(crate) fn resolve_display_artist(
@@ -294,13 +335,8 @@ pub(crate) fn resolve_display_artist(
 
     let sub = subtitle.trim();
     if !sub.is_empty() && !resolved.to_lowercase().contains(&sub.to_lowercase()) {
-        let sub_clean = sub
-            .strip_prefix("feat. ")
-            .or_else(|| sub.strip_prefix("feat "))
-            .or_else(|| sub.strip_prefix("ft. "))
-            .or_else(|| sub.strip_prefix("with "))
-            .unwrap_or(sub);
-        if !resolved.to_lowercase().contains(&sub_clean.to_lowercase()) {
+        let sub_clean = strip_feat_prefix(sub);
+        if !sub_clean.is_empty() && !resolved.to_lowercase().contains(&sub_clean.to_lowercase()) {
             resolved = format!("{resolved} feat. {sub_clean}");
         }
     }
@@ -325,11 +361,18 @@ pub(crate) fn count_artist_separators(s: &str) -> usize {
 }
 
 pub(crate) fn extract_featured_from_title(title: &str) -> Option<String> {
-    for open_char in ['(', '['] {
-        if let Some(start) = title.find(open_char) {
-            let sub = &title[start + 1..];
-            for marker in ["feat. ", "feat ", "ft. ", "ft ", "with "] {
-                if let Some(pos) = sub.to_lowercase().find(marker) {
+    const MARKERS: [&str; 5] = ["feat. ", "feat ", "ft. ", "ft ", "with "];
+
+    for (start, ch) in title.char_indices() {
+        if ch == '(' || ch == '[' {
+            let sub = &title[start + ch.len_utf8()..];
+            let sub_lower = sub.to_ascii_lowercase();
+            for marker in MARKERS {
+                if let Some(pos) = sub_lower.find(marker) {
+                    let before_marker = &sub[..pos];
+                    if before_marker.contains(')') || before_marker.contains(']') {
+                        continue;
+                    }
                     let after = &sub[pos + marker.len()..];
                     let end = after.find(&[')', ']'][..]).unwrap_or(after.len());
                     let feat = after[..end].trim();
@@ -464,5 +507,55 @@ mod tests {
         let album_artist = "Various Artists";
         let resolved = resolve_display_artist(artist, album_artist, "", "Get Lucky");
         assert_eq!(resolved, "Daft Punk");
+    }
+
+    #[test]
+    fn effective_position_stays_fixed_when_timeline_uninitialized() {
+        let mut track = Track {
+            title: "Test".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            state: PlaybackState::Playing,
+            position_ms: 5_000,
+            duration_ms: 30_000,
+            timeline_updated_unix_ms: 0,
+            artwork_url: None,
+        };
+        assert_eq!(track.effective_position_ms(100_000), 5_000);
+
+        track.timeline_updated_unix_ms = -1;
+        assert_eq!(track.effective_position_ms(100_000), 5_000);
+    }
+
+    #[test]
+    fn multi_artist_resolved_from_subtitle_case_insensitive() {
+        let artist = "Artist 1";
+        let album_artist = "Artist 1";
+        let resolved = resolve_display_artist(artist, album_artist, "Feat. Artist 2", "Song");
+        assert_eq!(resolved, "Artist 1 feat. Artist 2");
+    }
+
+    #[test]
+    fn extract_featured_with_turkish_and_german_unicode() {
+        assert_eq!(
+            extract_featured_from_title("Song (İSTANBUL Remix feat. Pashanim)"),
+            Some("Pashanim".to_string())
+        );
+        assert_eq!(
+            extract_featured_from_title("Track (GROẞSTADT [feat. Artist])"),
+            Some("Artist".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_featured_with_multiple_brackets() {
+        assert_eq!(
+            extract_featured_from_title("Song (Live) (feat. Veeze)"),
+            Some("Veeze".to_string())
+        );
+        assert_eq!(
+            extract_featured_from_title("Song (Remastered) (feat. Artist)"),
+            Some("Artist".to_string())
+        );
     }
 }
