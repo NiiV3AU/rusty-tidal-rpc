@@ -19,7 +19,7 @@ A high-performance, event-driven Discord Rich Presence background service for th
 - **Windows Tray Menu & Persistence**:
   - **Start with Windows**: Toggle autostart on boot without administrative privileges (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
   - **Discord presence enabled**: Toggle presence on and off on the fly; state is remembered across reboots (`HKCU\Software\tidal-discord-rpc`).
-- **Single-Instance Protection**: Enforced via a native Win32 Named Mutex (`Global\tidal-discord-rpc-single-instance`) so duplicate processes exit silently without resource contention.
+- **Single-Instance Protection**: Enforced via a native Win32 Named Mutex (`Local\tidal-discord-rpc-single-instance`) so duplicate processes exit silently without resource contention.
 - **Memory Safety & Leaks Protection**: Bounded LRU cache (capacity: 500 tracks) with TTL for negative lookups prevents unbounded heap growth during long sessions (< 10 MB RAM footprint).
 - **Type-Safe Presence State**: Struct-level equality comparisons eliminate spurious Discord IPC update spam (no pipe delimiter splitting bugs).
 

@@ -1,7 +1,8 @@
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc,
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
     thread::{Builder, JoinHandle},
@@ -19,10 +20,23 @@ const CACHE_CAPACITY: usize = 500;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 const TIDAL_WEB_TOKEN: &str = "CzET4vdadNUFQ5JU";
 
-fn system_country_code() -> String {
-    windows::Globalization::GeographicRegion::new()
-        .and_then(|region| region.CodeTwoLetter())
-        .map_or_else(|_| "US".to_string(), |code| code.to_string())
+fn system_country_code() -> &'static str {
+    static COUNTRY_CODE: OnceLock<String> = OnceLock::new();
+    COUNTRY_CODE.get_or_init(|| {
+        let code = windows::Globalization::GeographicRegion::new()
+            .and_then(|region| region.CodeTwoLetter())
+            .map(|c| c.to_string())
+            .ok();
+
+        if let Some(c) = code
+            && c.len() == 2
+            && c.chars().all(|ch| ch.is_ascii_alphabetic())
+            && !c.eq_ignore_ascii_case("ZZ")
+        {
+            return c;
+        }
+        "US".to_string()
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,20 +59,51 @@ pub(crate) struct ArtworkWorker {
 }
 
 impl ArtworkWorker {
-    pub(crate) fn spawn<F>(on_resolved: F) -> Result<Self>
+    pub(crate) fn spawn<F>(running: Arc<AtomicBool>, on_resolved: F) -> Result<Self>
     where
         F: Fn(ArtworkResult) + Send + Sync + 'static,
     {
-        let (request_tx, request_rx) = sync_channel::<ArtworkRequest>(32);
         let resolver = ArtworkResolver::new()?;
+        Self::spawn_inner(
+            running,
+            move |track, flag| resolver.lookup_cancellable(track, flag),
+            on_resolved,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_with_lookup<F, L>(
+        running: Arc<AtomicBool>,
+        lookup_fn: L,
+        on_resolved: F,
+    ) -> Result<Self>
+    where
+        F: Fn(ArtworkResult) + Send + Sync + 'static,
+        L: Fn(&Track, &AtomicBool) -> Option<String> + Send + 'static,
+    {
+        Self::spawn_inner(running, lookup_fn, on_resolved)
+    }
+
+    fn spawn_inner<F, L>(running: Arc<AtomicBool>, lookup_fn: L, on_resolved: F) -> Result<Self>
+    where
+        F: Fn(ArtworkResult) + Send + Sync + 'static,
+        L: Fn(&Track, &AtomicBool) -> Option<String> + Send + 'static,
+    {
+        let (request_tx, request_rx) = sync_channel::<ArtworkRequest>(32);
         let callback = Arc::new(on_resolved);
 
         let handle = Builder::new()
             .name("tidal-artwork-resolver".into())
             .spawn(move || {
                 while let Ok(mut request) = request_rx.recv() {
+                    if !running.load(Ordering::Relaxed) {
+                        break;
+                    }
                     while let Ok(newer) = request_rx.try_recv() {
                         request = newer;
+                    }
+                    if !running.load(Ordering::Relaxed) {
+                        break;
                     }
                     let dummy_track = Track {
                         title: request.title,
@@ -70,11 +115,13 @@ impl ArtworkWorker {
                         timeline_updated_unix_ms: 0,
                         artwork_url: None,
                     };
-                    let url = resolver.lookup(&dummy_track);
-                    callback(ArtworkResult {
-                        key: request.key,
-                        url,
-                    });
+                    let url = lookup_fn(&dummy_track, &running);
+                    if running.load(Ordering::Relaxed) {
+                        callback(ArtworkResult {
+                            key: request.key,
+                            url,
+                        });
+                    }
                 }
             })?;
 
@@ -194,33 +241,24 @@ pub(crate) enum CacheLookup {
     Miss,
 }
 
-pub(crate) struct ArtworkResolver {
-    client: Client,
+pub(crate) struct ArtworkCache {
     cache: LruCache<TrackKey, CacheEntry>,
 }
 
-impl ArtworkResolver {
-    pub(crate) fn new() -> Result<Self> {
+impl ArtworkCache {
+    pub(crate) fn new() -> Self {
         let capacity = NonZeroUsize::new(CACHE_CAPACITY).expect("CACHE_CAPACITY must be non-zero");
-        Ok(Self {
-            client: Client::builder()
-                .user_agent(concat!("tidal-discord-rpc/", env!("CARGO_PKG_VERSION")))
-                .timeout(Duration::from_secs(5))
-                .build()?,
+        Self {
             cache: LruCache::new(capacity),
-        })
+        }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_capacity(capacity: usize) -> Result<Self> {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
         let cap = NonZeroUsize::new(capacity).expect("capacity must be non-zero");
-        Ok(Self {
-            client: Client::builder()
-                .user_agent(concat!("tidal-discord-rpc/", env!("CARGO_PKG_VERSION")))
-                .timeout(Duration::from_secs(5))
-                .build()?,
+        Self {
             cache: LruCache::new(cap),
-        })
+        }
     }
 
     pub(crate) fn insert_cached(&mut self, key: TrackKey, url: Option<String>) {
@@ -249,8 +287,38 @@ impl ArtworkResolver {
     pub(crate) fn cache_len(&self) -> usize {
         self.cache.len()
     }
+}
 
+impl Default for ArtworkCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) struct ArtworkResolver {
+    client: Client,
+}
+
+impl ArtworkResolver {
+    pub(crate) fn new() -> Result<Self> {
+        Ok(Self {
+            client: Client::builder()
+                .user_agent(concat!("tidal-discord-rpc/", env!("CARGO_PKG_VERSION")))
+                .timeout(Duration::from_secs(5))
+                .build()?,
+        })
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn lookup(&self, track: &Track) -> Option<String> {
+        self.lookup_cancellable(track, &AtomicBool::new(true))
+    }
+
+    pub(crate) fn lookup_cancellable(&self, track: &Track, running: &AtomicBool) -> Option<String> {
+        if !running.load(Ordering::Relaxed) {
+            return None;
+        }
+
         let clean = clean_title(&track.title);
         let primary = primary_artist(&track.artist);
 
@@ -274,7 +342,10 @@ impl ArtworkResolver {
 
         // Tier 1: TIDAL Search API (exact catalog match for what is playing on TIDAL)
         for term in &terms {
-            match self.search_tidal(term, track, &country) {
+            if !running.load(Ordering::Relaxed) {
+                return None;
+            }
+            match self.search_tidal(term, track, country) {
                 Ok(Some(url)) => return Some(url),
                 Ok(None) => {}
                 Err(_) => break,
@@ -283,6 +354,9 @@ impl ArtworkResolver {
 
         // Tier 2: Deezer API (broad catalog, covers indie/mixtapes/rap without auth tokens)
         for term in &terms {
+            if !running.load(Ordering::Relaxed) {
+                return None;
+            }
             match self.search_deezer(term, track) {
                 Ok(Some(url)) => return Some(url),
                 Ok(None) => {}
@@ -292,7 +366,10 @@ impl ArtworkResolver {
 
         // Tier 3: Apple Music / iTunes API (legacy fallback)
         for term in &terms {
-            match self.search_itunes(term, track, &country) {
+            if !running.load(Ordering::Relaxed) {
+                return None;
+            }
+            match self.search_itunes(term, track, country) {
                 Ok(Some(url)) => return Some(url),
                 Ok(None) => {}
                 Err(_) => break,
@@ -337,13 +414,18 @@ impl ArtworkResolver {
                     .join(", ");
                 let cand_album = candidate.album.as_ref().map_or("", |a| a.title.as_str());
                 let score = score_candidate(track, &candidate.title, &cand_artist, cand_album);
-                let cover = candidate.album.and_then(|a| a.cover);
+                let cover = candidate
+                    .album
+                    .and_then(|a| a.cover)
+                    .filter(|c| !c.trim().is_empty());
                 cover.map(|c| (score, c))
             })
-            .filter(|(score, _)| *score >= 8)
-            .max_by_key(|(score, _)| *score);
+            .enumerate()
+            .map(|(idx, (score, cover))| (idx, score, cover))
+            .filter(|(_, score, _)| *score >= 8)
+            .max_by_key(|(idx, score, _)| (*score, std::cmp::Reverse(*idx)));
 
-        Ok(best.map(|(_, cover)| {
+        Ok(best.map(|(_, _, cover)| {
             format!(
                 "https://resources.tidal.com/images/{}/640x640.jpg",
                 cover.replace('-', "/")
@@ -367,13 +449,19 @@ impl ArtworkResolver {
                 let cand_artist = candidate.artist.as_ref().map_or("", |a| a.name.as_str());
                 let cand_album = candidate.album.as_ref().map_or("", |a| a.title.as_str());
                 let score = score_candidate(track, &candidate.title, cand_artist, cand_album);
-                let cover = candidate.album.and_then(|a| a.cover_xl.or(a.cover_big));
+                let cover = candidate.album.and_then(|a| {
+                    a.cover_xl
+                        .filter(|c| !c.trim().is_empty())
+                        .or_else(|| a.cover_big.filter(|c| !c.trim().is_empty()))
+                });
                 cover.map(|url| (score, url))
             })
-            .filter(|(score, _)| *score >= 8)
-            .max_by_key(|(score, _)| *score);
+            .enumerate()
+            .map(|(idx, (score, url))| (idx, score, url))
+            .filter(|(_, score, _)| *score >= 8)
+            .max_by_key(|(idx, score, _)| (*score, std::cmp::Reverse(*idx)));
 
-        Ok(best.map(|(_, url)| url))
+        Ok(best.map(|(_, _, url)| url))
     }
 
     fn search_itunes(
@@ -400,12 +488,15 @@ impl ArtworkResolver {
             .into_iter()
             .filter_map(|candidate| {
                 let score = match_score(track, &candidate);
-                candidate.artwork_url100.map(|url| (score, url))
+                let cover = candidate.artwork_url100.filter(|c| !c.trim().is_empty());
+                cover.map(|url| (score, url))
             })
-            .filter(|(score, _)| *score >= 8)
-            .max_by_key(|(score, _)| *score);
+            .enumerate()
+            .map(|(idx, (score, url))| (idx, score, url))
+            .filter(|(_, score, _)| *score >= 8)
+            .max_by_key(|(idx, score, _)| (*score, std::cmp::Reverse(*idx)));
 
-        Ok(best.map(|(_, url)| high_resolution(&url)))
+        Ok(best.map(|(_, _, url)| high_resolution(&url)))
     }
 }
 
@@ -483,17 +574,20 @@ pub(crate) fn extract_artist_tokens(artist: &str, title: &str) -> Vec<String> {
             })
             .collect();
     }
-    for open_char in ['(', '['] {
-        if let Some(idx) = title.find(open_char) {
-            let sub = &title[idx..];
-            for feat_marker in ["feat.", "feat ", "ft.", "ft ", "with "] {
-                if let Some(pos) = sub.to_lowercase().find(feat_marker) {
-                    let after = &sub[pos + feat_marker.len()..];
-                    let end = after.find(&[')', ']'][..]).unwrap_or(after.len());
-                    let feat_part = &after[..end];
-                    for p in feat_part.split(&[',', '&', '/'][..]) {
-                        raw_parts.push(p.trim().to_string());
-                    }
+    for (idx, ch) in title.match_indices(['(', '[']) {
+        let sub = &title[idx + ch.len()..];
+        let sub_lower = sub.to_ascii_lowercase();
+        for feat_marker in ["feat.", "feat ", "ft.", "ft ", "with "] {
+            if let Some(pos) = sub_lower.find(feat_marker) {
+                let before_marker = &sub[..pos];
+                if before_marker.contains(')') || before_marker.contains(']') {
+                    continue;
+                }
+                let after = &sub[pos + feat_marker.len()..];
+                let end = after.find(&[')', ']'][..]).unwrap_or(after.len());
+                let feat_part = &after[..end];
+                for p in feat_part.split(&[',', '&', '/'][..]) {
+                    raw_parts.push(p.trim().to_string());
                 }
             }
         }
@@ -550,8 +644,10 @@ pub(crate) fn score_candidate(
         || (!clean_track_title.is_empty() && clean_track_title == clean_cand_title)
     {
         score += 6;
-    } else if (!clean_track_title.is_empty() && norm_cand_title.starts_with(&clean_track_title))
-        || (!clean_cand_title.is_empty() && norm_track_title.starts_with(&clean_cand_title))
+    } else if clean_track_title.len() >= 4
+        && clean_cand_title.len() >= 4
+        && (norm_cand_title.starts_with(&clean_track_title)
+            || norm_track_title.starts_with(&clean_cand_title))
     {
         score += 5;
     }
@@ -688,7 +784,7 @@ mod tests {
 
     #[test]
     fn lru_cache_evicts_oldest_when_capacity_reached() {
-        let mut resolver = ArtworkResolver::with_capacity(2).unwrap();
+        let mut cache = ArtworkCache::with_capacity(2);
         let k1 = TrackKey {
             title: "T1".into(),
             artist: "A1".into(),
@@ -705,34 +801,26 @@ mod tests {
             album: "Al3".into(),
         };
 
-        resolver.insert_cached(k1.clone(), Some("url1".into()));
-        resolver.insert_cached(k2.clone(), Some("url2".into()));
-        assert_eq!(resolver.cache_len(), 2);
+        cache.insert_cached(k1.clone(), Some("url1".into()));
+        cache.insert_cached(k2.clone(), Some("url2".into()));
+        assert_eq!(cache.cache_len(), 2);
 
         // Access k1 so k2 becomes LRU
-        assert_eq!(
-            resolver.get_cached(&k1),
-            CacheLookup::Hit(Some("url1".into()))
-        );
+        assert_eq!(cache.get_cached(&k1), CacheLookup::Hit(Some("url1".into())));
 
         // Insert k3 -> should evict k2
-        resolver.insert_cached(k3.clone(), Some("url3".into()));
-        assert_eq!(resolver.cache_len(), 2);
-        assert_eq!(
-            resolver.get_cached(&k1),
-            CacheLookup::Hit(Some("url1".into()))
-        );
-        assert_eq!(resolver.get_cached(&k2), CacheLookup::Miss); // evicted!
-        assert_eq!(
-            resolver.get_cached(&k3),
-            CacheLookup::Hit(Some("url3".into()))
-        );
+        cache.insert_cached(k3.clone(), Some("url3".into()));
+        assert_eq!(cache.cache_len(), 2);
+        assert_eq!(cache.get_cached(&k1), CacheLookup::Hit(Some("url1".into())));
+        assert_eq!(cache.get_cached(&k2), CacheLookup::Miss); // evicted!
+        assert_eq!(cache.get_cached(&k3), CacheLookup::Hit(Some("url3".into())));
     }
 
     #[test]
     fn artwork_worker_spawns_and_handles_graceful_shutdown() {
+        let running = Arc::new(AtomicBool::new(true));
         let (tx, rx) = sync_channel(1);
-        let worker = ArtworkWorker::spawn(move |res| {
+        let worker = ArtworkWorker::spawn(Arc::clone(&running), move |res| {
             let _ = tx.send(res);
         })
         .expect("spawn should succeed");
@@ -866,11 +954,24 @@ mod tests {
 
     #[test]
     fn artwork_worker_drains_stale_burst_requests() {
+        let running = Arc::new(AtomicBool::new(true));
+        let (started_tx, started_rx) = sync_channel::<()>(1);
+        let (release_tx, release_rx) = sync_channel::<()>(1);
         let (tx, rx) = sync_channel(10);
-        let worker = ArtworkWorker::spawn(move |res| {
-            let _ = tx.send(res);
-        })
-        .expect("spawn should succeed");
+
+        let lookup_fn = move |track: &Track, _running: &AtomicBool| {
+            if track.title == "Burst1" {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+            }
+            Some(format!("http://example.com/{}.jpg", track.title))
+        };
+
+        let worker =
+            ArtworkWorker::spawn_with_lookup(Arc::clone(&running), lookup_fn, move |res| {
+                let _ = tx.send(res);
+            })
+            .expect("spawn should succeed");
 
         let r1 = ArtworkRequest {
             key: TrackKey {
@@ -902,19 +1003,82 @@ mod tests {
             artist: "Artist".into(),
             album: "Album".into(),
         };
+        let r4 = ArtworkRequest {
+            key: TrackKey {
+                title: "Burst4".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+            },
+            title: "Burst4".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+        };
 
         assert!(worker.request(r1));
+        // Wait until Burst1 is actively being processed by the worker
+        started_rx
+            .recv()
+            .expect("worker should have started Burst1");
+
+        // Queue Burst2, Burst3, Burst4 while Burst1 is blocked
         assert!(worker.request(r2));
         assert!(worker.request(r3));
+        assert!(worker.request(r4));
 
-        // When receiving resolutions, the latest request must complete
-        let mut titles = Vec::new();
-        while let Ok(res) = rx.recv_timeout(Duration::from_secs(8)) {
-            titles.push(res.key.title);
-            if titles.contains(&"Burst3".to_string()) {
-                break;
-            }
-        }
-        assert!(titles.contains(&"Burst3".to_string()));
+        // Release Burst1
+        release_tx.send(()).expect("should release Burst1");
+
+        // Collect resolved results: Burst1, then Burst4 (Burst2 and Burst3 were drained)
+        let first = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Burst1 should be resolved");
+        assert_eq!(first.key.title, "Burst1");
+
+        let second = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Burst4 should be resolved");
+        assert_eq!(second.key.title, "Burst4");
+
+        // Burst2 and Burst3 were drained and dropped
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn extract_artist_tokens_handles_unicode_uppercase_without_panicking() {
+        let tokens = extract_artist_tokens("Main Artist", "Song (İSTANBUL Remix feat. Veeze)");
+        assert!(tokens.contains(&"veeze".to_string()));
+        assert!(tokens.contains(&"mainartist".to_string()));
+
+        let tokens_eszett = extract_artist_tokens("Main Artist", "Song [GROẞ Remix feat. Veeze]");
+        assert!(tokens_eszett.contains(&"veeze".to_string()));
+    }
+
+    #[test]
+    fn extract_artist_tokens_iterates_all_brackets() {
+        let tokens = extract_artist_tokens(
+            "Artist",
+            "Song (Deluxe Edition) [feat. Veeze] (feat. Lil Baby)",
+        );
+        assert!(tokens.contains(&"veeze".to_string()));
+        assert!(tokens.contains(&"lilbaby".to_string()));
+    }
+
+    #[test]
+    fn short_title_does_not_match_intro_prefix() {
+        let track = Track {
+            title: "i".into(),
+            artist: "Kendrick Lamar".into(),
+            album: "To Pimp a Butterfly".into(),
+            state: PlaybackState::Playing,
+            position_ms: 0,
+            duration_ms: 230_000,
+            timeline_updated_unix_ms: 0,
+            artwork_url: None,
+        };
+        let score = score_candidate(&track, "Intro", "Kendrick Lamar", "To Pimp a Butterfly");
+        assert!(
+            score < 8,
+            "Score was {score}, expected < 8 to avoid false match"
+        );
     }
 }

@@ -19,7 +19,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use artwork::{ArtworkRequest, ArtworkResolver, ArtworkResult, ArtworkWorker, CacheLookup};
+use artwork::{ArtworkCache, ArtworkRequest, ArtworkResult, ArtworkWorker, CacheLookup};
 use discord::DiscordPresence;
 use media::{MediaEvent, PlaybackState, TidalMedia, Track, TrackKey};
 use tray_icon::{
@@ -48,7 +48,7 @@ pub(crate) enum AppEvent {
 
 fn main() -> Result<()> {
     let Some(_instance) = instance::SingleInstanceGuard::acquire(windows::core::w!(
-        "Global\\tidal-discord-rpc-single-instance"
+        "Local\\tidal-discord-rpc-single-instance"
     )) else {
         eprintln!("tidal-discord-rpc is already running; exiting duplicate instance.");
         return Ok(());
@@ -90,7 +90,7 @@ fn main() -> Result<()> {
 
     let exit_item = MenuItem::with_id("exit", "Exit", true, None);
     let menu = Menu::with_items(&[&enabled_item, &autostart_item, &exit_item])?;
-    let _tray = TrayIconBuilder::new()
+    let tray = TrayIconBuilder::new()
         .with_tooltip("TIDAL Discord RPC")
         .with_icon(tidal_icon()?)
         .with_menu(Box::new(menu))
@@ -107,18 +107,25 @@ fn main() -> Result<()> {
                     item.set_checked(next);
                 }
             });
-            let _ = config::save_presence_enabled(next);
+            if let Err(err) = config::save_presence_enabled(next) {
+                eprintln!("Failed to save presence enabled setting: {err:#}");
+            }
             let _ = menu_tx.try_send(AppEvent::PresenceToggled(next));
         }
         "autostart" => {
             let next = !config::is_autostart_enabled();
-            if config::set_autostart(next).is_ok() {
-                AUTOSTART_ITEM.with(|cell| {
-                    if let Some(item) = cell.borrow().as_ref() {
-                        item.set_checked(next);
-                    }
-                });
-            }
+            let actual = match config::set_autostart(next) {
+                Ok(()) => next,
+                Err(err) => {
+                    eprintln!("Failed to update autostart setting: {err:#}");
+                    !next
+                }
+            };
+            AUTOSTART_ITEM.with(|cell| {
+                if let Some(item) = cell.borrow().as_ref() {
+                    item.set_checked(actual);
+                }
+            });
         }
         "exit" => {
             menu_running.store(false, Ordering::SeqCst);
@@ -129,8 +136,11 @@ fn main() -> Result<()> {
     }));
 
     run_message_loop();
+    MenuEvent::set_event_handler::<fn(MenuEvent)>(None);
+    drop(tray);
     running.store(false, Ordering::SeqCst);
     let _ = event_tx.try_send(AppEvent::Shutdown);
+    drop(event_tx);
     let _ = worker.join();
     Ok(())
 }
@@ -160,12 +170,12 @@ fn run_rpc(
     .context("could not access Windows media sessions")?;
 
     let artwork_tx = event_tx;
-    let artwork_worker = ArtworkWorker::spawn(move |result| {
+    let artwork_worker = ArtworkWorker::spawn(Arc::clone(&running), move |result| {
         let _ = artwork_tx.try_send(AppEvent::ArtworkResolved(result));
     })
     .context("could not spawn artwork resolver worker")?;
 
-    let mut artwork_resolver = ArtworkResolver::new()?;
+    let mut artwork_cache = ArtworkCache::new();
     let mut discord = DiscordPresence::new(app_id);
 
     let mut is_enabled = enabled.load(Ordering::Relaxed);
@@ -177,7 +187,7 @@ fn run_rpc(
             Ok(Some(mut track)) => {
                 resolve_artwork(
                     &mut track,
-                    &mut artwork_resolver,
+                    &mut artwork_cache,
                     &artwork_worker,
                     &mut inflight_artwork,
                 );
@@ -243,7 +253,7 @@ fn run_rpc(
                     }
                 }
                 AppEvent::ArtworkResolved(result) => {
-                    artwork_resolver.insert_cached(result.key.clone(), result.url.clone());
+                    artwork_cache.insert_cached(result.key.clone(), result.url.clone());
                     if inflight_artwork.as_ref() == Some(&result.key) {
                         inflight_artwork = None;
                     }
@@ -268,7 +278,7 @@ fn run_rpc(
                 Ok(Some(mut track)) => {
                     resolve_artwork(
                         &mut track,
-                        &mut artwork_resolver,
+                        &mut artwork_cache,
                         &artwork_worker,
                         &mut inflight_artwork,
                     );
@@ -298,28 +308,28 @@ fn run_rpc(
 
 fn resolve_artwork(
     track: &mut Track,
-    resolver: &mut ArtworkResolver,
+    cache: &mut ArtworkCache,
     worker: &ArtworkWorker,
     inflight: &mut Option<TrackKey>,
 ) {
     let key = track.key();
-    match resolver.get_cached(&key) {
+    match cache.get_cached(&key) {
         CacheLookup::Hit(cached_url) => {
             track.artwork_url = cached_url;
-            if inflight.as_ref() == Some(&key) {
-                *inflight = None;
-            }
+            *inflight = None;
         }
         CacheLookup::Miss => {
             track.artwork_url = None;
             if inflight.as_ref() != Some(&key) {
-                *inflight = Some(key.clone());
-                worker.request(ArtworkRequest {
-                    key,
+                let sent = worker.request(ArtworkRequest {
+                    key: key.clone(),
                     title: track.title.clone(),
                     artist: track.artist.clone(),
                     album: track.album.clone(),
                 });
+                if sent {
+                    *inflight = Some(key);
+                }
             }
         }
     }
@@ -327,8 +337,8 @@ fn resolve_artwork(
 
 fn run_message_loop() {
     let mut message = MSG::default();
-    unsafe {
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        unsafe {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
