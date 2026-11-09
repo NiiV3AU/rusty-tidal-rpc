@@ -5,12 +5,12 @@ mod config;
 mod discord;
 mod instance;
 mod media;
+mod ui;
 
 use std::{
-    cell::RefCell,
     env,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -20,29 +20,23 @@ use std::{
 
 use anyhow::{Context, Result};
 use artwork::{ArtworkCache, ArtworkRequest, ArtworkResult, ArtworkWorker, CacheLookup};
+use config::{AppConfig, ArtworkProvider};
 use discord::DiscordPresence;
 use media::{MediaEvent, PlaybackState, TidalMedia, Track, TrackKey};
-use tray_icon::{
-    Icon, TrayIconBuilder,
-    menu::{CheckMenuItem, Menu, MenuEvent, MenuItem},
-};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use ui::UiStatusSnapshot;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MSG, PostQuitMessage, TranslateMessage,
+    DispatchMessageW, GetMessageW, MSG, TranslateMessage,
 };
 
 const DEFAULT_DISCORD_APP_ID: &str = "584458858731405315";
 const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
 
-thread_local! {
-    static ENABLED_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
-    static AUTOSTART_ITEM: RefCell<Option<CheckMenuItem>> = const { RefCell::new(None) };
-}
-
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum AppEvent {
     Media(MediaEvent),
     ArtworkResolved(ArtworkResult),
-    PresenceToggled(bool),
+    ConfigUpdated(AppConfig),
     Shutdown,
 }
 
@@ -55,88 +49,60 @@ fn main() -> Result<()> {
     };
 
     let running = Arc::new(AtomicBool::new(true));
-    let initial_enabled = config::load_presence_enabled();
-    let enabled = Arc::new(AtomicBool::new(initial_enabled));
+    let initial_config = config::load_config();
+    let status_snapshot = Arc::new(RwLock::new(UiStatusSnapshot::default()));
 
     let (event_tx, event_rx) = sync_channel::<AppEvent>(64);
 
+    let flyout = ui::FlyoutWindow::new(
+        initial_config.clone(),
+        Arc::clone(&status_snapshot),
+        event_tx.clone(),
+        Arc::clone(&running),
+    )?;
+    let flyout_hwnd_raw = flyout.hwnd_raw();
+
     let worker_running = Arc::clone(&running);
-    let worker_enabled = Arc::clone(&enabled);
+    let worker_snapshot = Arc::clone(&status_snapshot);
     let worker_tx = event_tx.clone();
+    let worker_config = initial_config;
     let worker = thread::spawn(move || {
-        if let Err(error) = run_rpc(worker_running, worker_enabled, event_rx, worker_tx) {
+        if let Err(error) = run_rpc(
+            worker_running,
+            worker_snapshot,
+            flyout_hwnd_raw,
+            event_rx,
+            worker_tx,
+            worker_config,
+        ) {
             eprintln!("TIDAL RPC stopped: {error:#}");
         }
     });
 
-    let enabled_item = CheckMenuItem::with_id(
-        "presence-enabled",
-        "Discord presence enabled",
-        true,
-        initial_enabled,
-        None,
-    );
-    ENABLED_ITEM.with(|cell| *cell.borrow_mut() = Some(enabled_item.clone()));
-
-    let autostart_enabled = config::is_autostart_enabled();
-    let autostart_item = CheckMenuItem::with_id(
-        "autostart",
-        "Start with Windows",
-        true,
-        autostart_enabled,
-        None,
-    );
-    AUTOSTART_ITEM.with(|cell| *cell.borrow_mut() = Some(autostart_item.clone()));
-
-    let exit_item = MenuItem::with_id("exit", "Exit", true, None);
-    let menu = Menu::with_items(&[&enabled_item, &autostart_item, &exit_item])?;
     let tray = TrayIconBuilder::new()
         .with_tooltip("TIDAL Discord RPC")
         .with_icon(tidal_icon()?)
-        .with_menu(Box::new(menu))
         .build()?;
 
-    let menu_running = Arc::clone(&running);
-    let menu_enabled = Arc::clone(&enabled);
-    let menu_tx = event_tx.clone();
-    MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id.0.as_str() {
-        "presence-enabled" => {
-            let next = menu_enabled.fetch_xor(true, Ordering::SeqCst) ^ true;
-            ENABLED_ITEM.with(|cell| {
-                if let Some(item) = cell.borrow().as_ref() {
-                    item.set_checked(next);
-                }
-            });
-            if let Err(err) = config::save_presence_enabled(next) {
-                eprintln!("Failed to save presence enabled setting: {err:#}");
-            }
-            let _ = menu_tx.try_send(AppEvent::PresenceToggled(next));
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left | MouseButton::Right,
+            button_state: MouseButtonState::Up,
+            rect,
+            ..
+        } = event
+        {
+            let x = rect.position.x.round() as i32;
+            let y = rect.position.y.round() as i32;
+            let w = rect.size.width as i32;
+            let h = rect.size.height as i32;
+            ui::notify_tray_click(flyout_hwnd_raw, x, y, w, h);
         }
-        "autostart" => {
-            let next = !config::is_autostart_enabled();
-            let actual = match config::set_autostart(next) {
-                Ok(()) => next,
-                Err(err) => {
-                    eprintln!("Failed to update autostart setting: {err:#}");
-                    !next
-                }
-            };
-            AUTOSTART_ITEM.with(|cell| {
-                if let Some(item) = cell.borrow().as_ref() {
-                    item.set_checked(actual);
-                }
-            });
-        }
-        "exit" => {
-            menu_running.store(false, Ordering::SeqCst);
-            let _ = menu_tx.try_send(AppEvent::Shutdown);
-            unsafe { PostQuitMessage(0) };
-        }
-        _ => {}
     }));
 
     run_message_loop();
-    MenuEvent::set_event_handler::<fn(MenuEvent)>(None);
+    TrayIconEvent::set_event_handler::<fn(TrayIconEvent)>(None);
+    drop(flyout);
     drop(tray);
     running.store(false, Ordering::SeqCst);
     let _ = event_tx.try_send(AppEvent::Shutdown);
@@ -145,12 +111,34 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+fn update_ui_status(
+    status_snapshot: &RwLock<UiStatusSnapshot>,
+    flyout_hwnd: isize,
+    track: Option<&Track>,
+    provider: Option<ArtworkProvider>,
+    discord_connected: bool,
+) {
+    if let Ok(mut snap) = status_snapshot.write() {
+        *snap = UiStatusSnapshot {
+            track_title: track.map(|t| t.title.clone()),
+            artist: track.map_or_else(String::new, |t| t.artist.clone()),
+            album: track.map_or_else(String::new, |t| t.album.clone()),
+            state: track.map(|t| t.state),
+            artwork_provider: provider,
+            discord_connected,
+        };
+    }
+    ui::notify_state_changed(flyout_hwnd);
+}
+
 #[allow(clippy::needless_pass_by_value)]
 fn run_rpc(
     running: Arc<AtomicBool>,
-    enabled: Arc<AtomicBool>,
+    status_snapshot: Arc<RwLock<UiStatusSnapshot>>,
+    flyout_hwnd: isize,
     event_rx: Receiver<AppEvent>,
     event_tx: SyncSender<AppEvent>,
+    initial_config: AppConfig,
 ) -> Result<()> {
     unsafe {
         windows::Win32::System::WinRT::RoInitialize(
@@ -178,29 +166,57 @@ fn run_rpc(
     let mut artwork_cache = ArtworkCache::new();
     let mut discord = DiscordPresence::new(app_id);
 
-    let mut is_enabled = enabled.load(Ordering::Relaxed);
+    let mut config = initial_config;
+    let mut config_generation: u64 = 0;
     let mut current_track: Option<Track> = None;
+    let mut current_provider: Option<ArtworkProvider> = None;
     let mut inflight_artwork: Option<TrackKey> = None;
 
-    if is_enabled {
+    if config.presence_enabled {
         match media.current() {
             Ok(Some(mut track)) => {
                 resolve_artwork(
                     &mut track,
+                    &mut current_provider,
                     &mut artwork_cache,
                     &artwork_worker,
                     &mut inflight_artwork,
+                    &config,
+                    config_generation,
                 );
-                discord.publish(&track);
+                discord.publish(&track, &config);
+                update_ui_status(
+                    &status_snapshot,
+                    flyout_hwnd,
+                    Some(&track),
+                    current_provider,
+                    discord.is_connected(),
+                );
                 current_track = Some(track);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                update_ui_status(
+                    &status_snapshot,
+                    flyout_hwnd,
+                    None,
+                    None,
+                    discord.is_connected(),
+                );
+            }
             Err(error) => eprintln!("TIDAL initial media read failed: {error:#}"),
         }
+    } else {
+        update_ui_status(
+            &status_snapshot,
+            flyout_hwnd,
+            None,
+            None,
+            discord.is_connected(),
+        );
     }
 
     while running.load(Ordering::Relaxed) {
-        let timeout = match (&current_track, is_enabled) {
+        let timeout = match (&current_track, config.presence_enabled) {
             (Some(track), true) if track.state == PlaybackState::Playing => Some(RESYNC_INTERVAL),
             _ => None,
         };
@@ -236,24 +252,78 @@ fn run_rpc(
                     discord.clear();
                     return Ok(());
                 }
-                AppEvent::PresenceToggled(new_state) => {
-                    is_enabled = new_state;
-                    if !is_enabled {
+                AppEvent::ConfigUpdated(new_config) => {
+                    let artwork_settings_changed = config.custom_country_code
+                        != new_config.custom_country_code
+                        || config.artwork_providers != new_config.artwork_providers;
+                    let presence_toggled_on =
+                        !config.presence_enabled && new_config.presence_enabled;
+
+                    config = new_config;
+                    config_generation = config_generation.wrapping_add(1);
+
+                    if !config.presence_enabled {
                         discord.clear();
                         current_track = None;
+                        current_provider = None;
                         inflight_artwork = None;
-                    } else {
+                        update_ui_status(
+                            &status_snapshot,
+                            flyout_hwnd,
+                            None,
+                            None,
+                            discord.is_connected(),
+                        );
+                    } else if artwork_settings_changed {
+                        artwork_cache.clear();
+                        inflight_artwork = None;
+                        if let Some(ref mut track) = current_track {
+                            resolve_artwork(
+                                track,
+                                &mut current_provider,
+                                &mut artwork_cache,
+                                &artwork_worker,
+                                &mut inflight_artwork,
+                                &config,
+                                config_generation,
+                            );
+                            discord.publish(track, &config);
+                            update_ui_status(
+                                &status_snapshot,
+                                flyout_hwnd,
+                                Some(track),
+                                current_provider,
+                                discord.is_connected(),
+                            );
+                        }
+                    } else if presence_toggled_on {
                         need_media_refresh = true;
+                    } else if let Some(ref track) = current_track {
+                        discord.publish(track, &config);
+                        update_ui_status(
+                            &status_snapshot,
+                            flyout_hwnd,
+                            Some(track),
+                            current_provider,
+                            discord.is_connected(),
+                        );
                     }
                 }
                 AppEvent::Media(event) => {
                     let _ = event;
-                    if is_enabled {
+                    if config.presence_enabled {
                         need_media_refresh = true;
                     }
                 }
                 AppEvent::ArtworkResolved(result) => {
-                    artwork_cache.insert_cached(result.key.clone(), result.url.clone());
+                    if result.generation != config_generation {
+                        continue;
+                    }
+                    artwork_cache.insert_cached(
+                        result.key.clone(),
+                        result.url.clone(),
+                        result.provider,
+                    );
                     if inflight_artwork.as_ref() == Some(&result.key) {
                         inflight_artwork = None;
                     }
@@ -261,15 +331,23 @@ fn run_rpc(
                         && track.key() == result.key
                     {
                         track.artwork_url = result.url;
-                        if is_enabled {
-                            discord.publish(track);
+                        current_provider = result.provider;
+                        if config.presence_enabled {
+                            discord.publish(track, &config);
                         }
+                        update_ui_status(
+                            &status_snapshot,
+                            flyout_hwnd,
+                            Some(track),
+                            current_provider,
+                            discord.is_connected(),
+                        );
                     }
                 }
             }
         }
 
-        if !is_enabled {
+        if !config.presence_enabled {
             continue;
         }
 
@@ -278,27 +356,60 @@ fn run_rpc(
                 Ok(Some(mut track)) => {
                     resolve_artwork(
                         &mut track,
+                        &mut current_provider,
                         &mut artwork_cache,
                         &artwork_worker,
                         &mut inflight_artwork,
+                        &config,
+                        config_generation,
                     );
-                    discord.publish(&track);
+                    discord.publish(&track, &config);
+                    update_ui_status(
+                        &status_snapshot,
+                        flyout_hwnd,
+                        Some(&track),
+                        current_provider,
+                        discord.is_connected(),
+                    );
                     current_track = Some(track);
                 }
                 Ok(None) => {
                     discord.clear();
                     current_track = None;
+                    current_provider = None;
                     inflight_artwork = None;
+                    update_ui_status(
+                        &status_snapshot,
+                        flyout_hwnd,
+                        None,
+                        None,
+                        discord.is_connected(),
+                    );
                 }
                 Err(error) => {
                     eprintln!("TIDAL media read failed: {error:#}");
                     discord.clear();
                     current_track = None;
+                    current_provider = None;
                     inflight_artwork = None;
+                    update_ui_status(
+                        &status_snapshot,
+                        flyout_hwnd,
+                        None,
+                        None,
+                        discord.is_connected(),
+                    );
                 }
             }
         } else if let Some(ref track) = current_track {
-            discord.publish(track);
+            discord.publish(track, &config);
+            update_ui_status(
+                &status_snapshot,
+                flyout_hwnd,
+                Some(track),
+                current_provider,
+                discord.is_connected(),
+            );
         }
     }
 
@@ -308,24 +419,32 @@ fn run_rpc(
 
 fn resolve_artwork(
     track: &mut Track,
+    current_provider: &mut Option<ArtworkProvider>,
     cache: &mut ArtworkCache,
     worker: &ArtworkWorker,
     inflight: &mut Option<TrackKey>,
+    config: &AppConfig,
+    config_generation: u64,
 ) {
     let key = track.key();
     match cache.get_cached(&key) {
-        CacheLookup::Hit(cached_url) => {
+        CacheLookup::Hit(cached_url, provider) => {
             track.artwork_url = cached_url;
+            *current_provider = provider;
             *inflight = None;
         }
         CacheLookup::Miss => {
             track.artwork_url = None;
+            *current_provider = None;
             if inflight.as_ref() != Some(&key) {
                 let sent = worker.request(ArtworkRequest {
                     key: key.clone(),
                     title: track.title.clone(),
                     artist: track.artist.clone(),
                     album: track.album.clone(),
+                    generation: config_generation,
+                    country_code: config.custom_country_code.clone(),
+                    providers: config.enabled_providers(),
                 });
                 if sent {
                     *inflight = Some(key);
@@ -363,6 +482,7 @@ fn tidal_icon() -> Result<Icon> {
     Ok(Icon::from_rgba(rgba, SIZE, SIZE)?)
 }
 
+#[derive(Debug)]
 struct WinRtGuard;
 
 impl Drop for WinRtGuard {
