@@ -1,4 +1,4 @@
-use std::mem::size_of;
+use std::{mem::size_of, os::windows::ffi::OsStrExt};
 
 use anyhow::Result;
 use windows::{
@@ -18,59 +18,89 @@ const APP_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc");
 const APP_NAME: PCWSTR = w!("TidalDiscordRpc");
 const PRESENCE_ENABLED_VAL: PCWSTR = w!("PresenceEnabled");
 
-pub(crate) fn is_autostart_enabled() -> bool {
-    let mut hkey = HKEY::default();
+#[derive(Debug)]
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn is_autostart_enabled_in(subkey: PCWSTR, value_name: PCWSTR) -> bool {
+    let mut raw_hkey = HKEY::default();
     let status = unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            RUN_KEY,
+            subkey,
             None,
             KEY_QUERY_VALUE,
-            &raw mut hkey,
+            &raw mut raw_hkey,
         )
     };
     if status != ERROR_SUCCESS {
         return false;
     }
+    let hkey = RegKey(raw_hkey);
 
+    let mut val_type = REG_VALUE_TYPE::default();
     let mut data_len = 0u32;
-    let query_status =
-        unsafe { RegQueryValueExW(hkey, APP_NAME, None, None, None, Some(&raw mut data_len)) };
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
-    query_status == ERROR_SUCCESS && data_len > 0
+    let query_status = unsafe {
+        RegQueryValueExW(
+            hkey.0,
+            value_name,
+            None,
+            Some(&raw mut val_type),
+            None,
+            Some(&raw mut data_len),
+        )
+    };
+    query_status == ERROR_SUCCESS && val_type == REG_SZ && data_len > (size_of::<u16>() as u32)
 }
 
-pub(crate) fn set_autostart(enabled: bool) -> Result<()> {
-    let mut hkey = HKEY::default();
+fn set_autostart_in(subkey: PCWSTR, value_name: PCWSTR, enabled: bool) -> Result<()> {
+    let wide = if enabled {
+        let current_exe = std::env::current_exe()?;
+        let mut wide = Vec::new();
+        wide.push(u16::from(b'"'));
+        wide.extend(current_exe.as_os_str().encode_wide());
+        wide.push(u16::from(b'"'));
+        wide.push(0);
+        Some(wide)
+    } else {
+        None
+    };
+
+    let mut raw_hkey = HKEY::default();
     let status = unsafe {
-        RegOpenKeyExW(
+        RegCreateKeyExW(
             HKEY_CURRENT_USER,
-            RUN_KEY,
+            subkey,
             None,
+            None,
+            REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
-            &raw mut hkey,
+            None,
+            &raw mut raw_hkey,
+            None,
         )
     };
     if status != ERROR_SUCCESS {
-        anyhow::bail!("Failed to open Run registry key: {status:?}");
+        anyhow::bail!("Failed to create/open registry key: {status:?}");
     }
+    let hkey = RegKey(raw_hkey);
 
-    let result = if enabled {
-        let current_exe = std::env::current_exe()?;
-        let exe_str = current_exe.to_string_lossy();
-        let quoted_cmd = format!("\"{exe_str}\"");
-        let wide: Vec<u16> = quoted_cmd
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
+    let result = if let Some(wide) = wide {
         let bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * size_of::<u16>())
         };
-        unsafe { RegSetValueExW(hkey, APP_NAME, None, REG_SZ, Some(bytes)) }
+        unsafe { RegSetValueExW(hkey.0, value_name, None, REG_SZ, Some(bytes)) }
     } else {
-        let del_status = unsafe { RegDeleteValueW(hkey, APP_NAME) };
+        let del_status = unsafe { RegDeleteValueW(hkey.0, value_name) };
         if del_status == ERROR_FILE_NOT_FOUND {
             ERROR_SUCCESS
         } else {
@@ -78,47 +108,41 @@ pub(crate) fn set_autostart(enabled: bool) -> Result<()> {
         }
     };
 
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
-
     if result != ERROR_SUCCESS {
         anyhow::bail!("Failed to set autostart registry value: {result:?}");
     }
     Ok(())
 }
 
-pub(crate) fn load_presence_enabled() -> bool {
-    let mut hkey = HKEY::default();
+fn load_presence_enabled_in(subkey: PCWSTR, value_name: PCWSTR) -> bool {
+    let mut raw_hkey = HKEY::default();
     let status = unsafe {
         RegOpenKeyExW(
             HKEY_CURRENT_USER,
-            APP_KEY,
+            subkey,
             None,
             KEY_QUERY_VALUE,
-            &raw mut hkey,
+            &raw mut raw_hkey,
         )
     };
     if status != ERROR_SUCCESS {
         return true; // Default to enabled
     }
+    let hkey = RegKey(raw_hkey);
 
     let mut val = 0u32;
     let mut val_len = size_of::<u32>() as u32;
     let mut val_type = REG_VALUE_TYPE::default();
     let query_status = unsafe {
         RegQueryValueExW(
-            hkey,
-            PRESENCE_ENABLED_VAL,
+            hkey.0,
+            value_name,
             None,
             Some(&raw mut val_type),
             Some((&raw mut val).cast::<u8>()),
             Some(&raw mut val_len),
         )
     };
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
 
     if query_status == ERROR_SUCCESS && val_type == REG_DWORD {
         val != 0
@@ -127,33 +151,30 @@ pub(crate) fn load_presence_enabled() -> bool {
     }
 }
 
-pub(crate) fn save_presence_enabled(enabled: bool) -> Result<()> {
-    let mut hkey = HKEY::default();
+fn save_presence_enabled_in(subkey: PCWSTR, value_name: PCWSTR, enabled: bool) -> Result<()> {
+    let mut raw_hkey = HKEY::default();
     let status = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
-            APP_KEY,
+            subkey,
             None,
             None,
             REG_OPTION_NON_VOLATILE,
             KEY_SET_VALUE,
             None,
-            &raw mut hkey,
+            &raw mut raw_hkey,
             None,
         )
     };
     if status != ERROR_SUCCESS {
         anyhow::bail!("Failed to create/open app registry key: {status:?}");
     }
+    let hkey = RegKey(raw_hkey);
 
     let val: u32 = u32::from(enabled);
     let bytes: &[u8] =
         unsafe { std::slice::from_raw_parts((&raw const val).cast::<u8>(), size_of::<u32>()) };
-    let set_status =
-        unsafe { RegSetValueExW(hkey, PRESENCE_ENABLED_VAL, None, REG_DWORD, Some(bytes)) };
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
+    let set_status = unsafe { RegSetValueExW(hkey.0, value_name, None, REG_DWORD, Some(bytes)) };
 
     if set_status != ERROR_SUCCESS {
         anyhow::bail!("Failed to save presence enabled state: {set_status:?}");
@@ -161,26 +182,97 @@ pub(crate) fn save_presence_enabled(enabled: bool) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_autostart_enabled() -> bool {
+    is_autostart_enabled_in(RUN_KEY, APP_NAME)
+}
+
+pub(crate) fn set_autostart(enabled: bool) -> Result<()> {
+    set_autostart_in(RUN_KEY, APP_NAME, enabled)
+}
+
+pub(crate) fn load_presence_enabled() -> bool {
+    load_presence_enabled_in(APP_KEY, PRESENCE_ENABLED_VAL)
+}
+
+pub(crate) fn save_presence_enabled(enabled: bool) -> Result<()> {
+    save_presence_enabled_in(APP_KEY, PRESENCE_ENABLED_VAL, enabled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Registry::RegDeleteKeyW;
+
+    const TEST_PARENT_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests");
+    const AUTOSTART_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\Autostart");
+    const PRESENCE_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\Presence");
+    const AUTOSTART_TEST_VAL: PCWSTR = w!("AutostartTestVal");
+    const PRESENCE_TEST_VAL: PCWSTR = w!("PresenceEnabledTestVal");
+
+    fn cleanup_test_key(subkey: PCWSTR, value_name: PCWSTR) {
+        let mut raw_hkey = HKEY::default();
+        if unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey,
+                None,
+                KEY_SET_VALUE,
+                &raw mut raw_hkey,
+            )
+        } == ERROR_SUCCESS
+        {
+            let hkey = RegKey(raw_hkey);
+            unsafe {
+                let _ = RegDeleteValueW(hkey.0, value_name);
+            }
+        }
+        unsafe {
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey);
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, TEST_PARENT_KEY);
+        }
+    }
 
     #[test]
     fn autostart_toggle_roundtrip() {
-        let initial = is_autostart_enabled();
-        assert!(set_autostart(!initial).is_ok());
-        assert_eq!(is_autostart_enabled(), !initial);
-        assert!(set_autostart(initial).is_ok());
-        assert_eq!(is_autostart_enabled(), initial);
+        cleanup_test_key(AUTOSTART_TEST_KEY, AUTOSTART_TEST_VAL);
+
+        assert!(!is_autostart_enabled_in(
+            AUTOSTART_TEST_KEY,
+            AUTOSTART_TEST_VAL
+        ));
+        assert!(set_autostart_in(AUTOSTART_TEST_KEY, AUTOSTART_TEST_VAL, true).is_ok());
+        assert!(is_autostart_enabled_in(
+            AUTOSTART_TEST_KEY,
+            AUTOSTART_TEST_VAL
+        ));
+        assert!(set_autostart_in(AUTOSTART_TEST_KEY, AUTOSTART_TEST_VAL, false).is_ok());
+        assert!(!is_autostart_enabled_in(
+            AUTOSTART_TEST_KEY,
+            AUTOSTART_TEST_VAL
+        ));
+
+        cleanup_test_key(AUTOSTART_TEST_KEY, AUTOSTART_TEST_VAL);
     }
 
     #[test]
     fn presence_enabled_persistence_roundtrip() {
-        let original = load_presence_enabled();
-        let target = !original;
-        assert!(save_presence_enabled(target).is_ok());
-        assert_eq!(load_presence_enabled(), target);
-        assert!(save_presence_enabled(original).is_ok());
-        assert_eq!(load_presence_enabled(), original);
+        cleanup_test_key(PRESENCE_TEST_KEY, PRESENCE_TEST_VAL);
+
+        assert!(load_presence_enabled_in(
+            PRESENCE_TEST_KEY,
+            PRESENCE_TEST_VAL
+        ));
+        assert!(save_presence_enabled_in(PRESENCE_TEST_KEY, PRESENCE_TEST_VAL, false).is_ok());
+        assert!(!load_presence_enabled_in(
+            PRESENCE_TEST_KEY,
+            PRESENCE_TEST_VAL
+        ));
+        assert!(save_presence_enabled_in(PRESENCE_TEST_KEY, PRESENCE_TEST_VAL, true).is_ok());
+        assert!(load_presence_enabled_in(
+            PRESENCE_TEST_KEY,
+            PRESENCE_TEST_VAL
+        ));
+
+        cleanup_test_key(PRESENCE_TEST_KEY, PRESENCE_TEST_VAL);
     }
 }
