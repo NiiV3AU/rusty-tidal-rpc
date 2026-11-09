@@ -19,6 +19,8 @@ const APP_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc");
 const APP_NAME: PCWSTR = w!("TidalDiscordRpc");
 const PRESENCE_ENABLED_VAL: PCWSTR = w!("PresenceEnabled");
 const CONFIG_JSON_VAL: PCWSTR = w!("ConfigJson");
+const PERSONALIZE_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+const SYSTEM_USES_LIGHT_THEME_VAL: PCWSTR = w!("SystemUsesLightTheme");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -438,6 +440,43 @@ fn save_config_in(
     Ok(())
 }
 
+fn is_system_light_theme_in(subkey: PCWSTR, value_name: PCWSTR) -> bool {
+    let mut raw_hkey = HKEY::default();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey,
+            None,
+            KEY_QUERY_VALUE,
+            &raw mut raw_hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return false;
+    }
+    let hkey = RegKey(raw_hkey);
+
+    let mut val = 0u32;
+    let mut val_len = size_of::<u32>() as u32;
+    let mut val_type = REG_VALUE_TYPE::default();
+    let query_status = unsafe {
+        RegQueryValueExW(
+            hkey.0,
+            value_name,
+            None,
+            Some(&raw mut val_type),
+            Some((&raw mut val).cast::<u8>()),
+            Some(&raw mut val_len),
+        )
+    };
+
+    query_status == ERROR_SUCCESS && val_type == REG_DWORD && val != 0
+}
+
+pub(crate) fn is_system_light_theme() -> bool {
+    is_system_light_theme_in(PERSONALIZE_KEY, SYSTEM_USES_LIGHT_THEME_VAL)
+}
+
 pub(crate) fn is_autostart_enabled() -> bool {
     is_autostart_enabled_in(RUN_KEY, APP_NAME)
 }
@@ -463,11 +502,13 @@ mod tests {
     const AUTOSTART_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\Autostart");
     const PRESENCE_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\Presence");
     const CONFIG_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\ConfigJson");
+    const PERSONALIZE_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\Personalize");
 
     const AUTOSTART_TEST_VAL: PCWSTR = w!("AutostartTestVal");
     const PRESENCE_TEST_VAL: PCWSTR = w!("PresenceEnabledTestVal");
     const CONFIG_TEST_JSON_VAL: PCWSTR = w!("ConfigJsonTestVal");
     const CONFIG_TEST_LEGACY_VAL: PCWSTR = w!("PresenceEnabledTestVal");
+    const PERSONALIZE_TEST_VAL: PCWSTR = w!("SystemUsesLightThemeTestVal");
 
     fn cleanup_test_key(subkey: PCWSTR, value_name: PCWSTR) {
         let mut raw_hkey = HKEY::default();
@@ -715,5 +756,29 @@ mod tests {
             CONFIG_TEST_KEY,
             &[CONFIG_TEST_JSON_VAL, CONFIG_TEST_LEGACY_VAL],
         );
+    }
+
+    #[test]
+    fn system_light_theme_detection_roundtrip() {
+        cleanup_test_key(PERSONALIZE_TEST_KEY, PERSONALIZE_TEST_VAL);
+
+        assert!(!is_system_light_theme_in(
+            PERSONALIZE_TEST_KEY,
+            PERSONALIZE_TEST_VAL
+        ));
+        assert!(save_presence_enabled_in(PERSONALIZE_TEST_KEY, PERSONALIZE_TEST_VAL, true).is_ok());
+        assert!(is_system_light_theme_in(
+            PERSONALIZE_TEST_KEY,
+            PERSONALIZE_TEST_VAL
+        ));
+        assert!(
+            save_presence_enabled_in(PERSONALIZE_TEST_KEY, PERSONALIZE_TEST_VAL, false).is_ok()
+        );
+        assert!(!is_system_light_theme_in(
+            PERSONALIZE_TEST_KEY,
+            PERSONALIZE_TEST_VAL
+        ));
+
+        cleanup_test_key(PERSONALIZE_TEST_KEY, PERSONALIZE_TEST_VAL);
     }
 }

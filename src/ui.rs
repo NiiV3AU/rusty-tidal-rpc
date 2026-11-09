@@ -15,11 +15,14 @@ use windows::{
         Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Direct2D::{
-                Common::{D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F},
+                Common::{
+                    D2D_RECT_F, D2D_SIZE_U, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+                    D2D1_FIGURE_END_CLOSED,
+                },
                 D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
                 D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-                D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Factory,
-                ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+                D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Brush,
+                ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
             },
             DirectWrite::{
                 DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -50,13 +53,14 @@ use windows::{
                 PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_SHOWWINDOW,
                 SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WA_INACTIVE,
                 WM_ACTIVATE, WM_APP, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WNDCLASSEXW, WS_CLIPCHILDREN,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETTINGCHANGE, WNDCLASSEXW,
+                WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
     core::{BOOL, PCWSTR, Result as WinResult, w},
 };
+use windows_numerics::Vector2;
 
 use crate::{
     AppEvent, artwork,
@@ -69,6 +73,7 @@ pub(crate) const HEIGHT: f32 = 480.0;
 
 pub(crate) const WM_APP_TRAY_CLICK: u32 = WM_APP + 1;
 pub(crate) const WM_APP_STATE_CHANGED: u32 = WM_APP + 2;
+pub(crate) const WM_APP_THEME_CHANGED: u32 = WM_APP + 3;
 const D2DERR_RECREATE_TARGET_CODE: i32 = 0x8899_000C_u32 as i32;
 
 static TRAY_X: AtomicI32 = AtomicI32::new(0);
@@ -442,6 +447,8 @@ struct RenderResources {
     brush_badge_bg: ID2D1SolidColorBrush,
     brush_input_bg: ID2D1SolidColorBrush,
     brush_input_focus: ID2D1SolidColorBrush,
+    brush_logo_bg: ID2D1SolidColorBrush,
+    brush_blurple: ID2D1SolidColorBrush,
 }
 
 impl RenderResources {
@@ -463,6 +470,8 @@ impl RenderResources {
             let brush_badge_bg = target.CreateSolidColorBrush(&rgba(30, 41, 59, 1.0), None)?;
             let brush_input_bg = target.CreateSolidColorBrush(&rgba(15, 23, 42, 1.0), None)?;
             let brush_input_focus = target.CreateSolidColorBrush(&rgba(56, 189, 248, 1.0), None)?;
+            let brush_logo_bg = target.CreateSolidColorBrush(&rgba(16, 15, 13, 1.0), None)?;
+            let brush_blurple = target.CreateSolidColorBrush(&rgba(88, 101, 242, 1.0), None)?;
 
             Ok(Self {
                 target,
@@ -481,6 +490,8 @@ impl RenderResources {
                 brush_badge_bg,
                 brush_input_bg,
                 brush_input_focus,
+                brush_logo_bg,
+                brush_blurple,
             })
         }
     }
@@ -597,12 +608,53 @@ impl FlyoutState {
         fill_rounded(target, card_rect, 8.0, &resources.brush_card);
         draw_rounded(target, card_rect, 8.0, &resources.brush_card_border, 1.0);
 
+        let logo_rect = D2D_RECT_F {
+            left: 22.0,
+            top: 18.0,
+            right: 40.0,
+            bottom: 36.0,
+        };
+        fill_rounded(target, logo_rect, 4.0, &resources.brush_logo_bg);
+
+        fill_diamond(
+            &self.d2d_factory,
+            target,
+            31.0,
+            24.75,
+            2.25,
+            &resources.brush_blurple,
+        );
+        fill_diamond(
+            &self.d2d_factory,
+            target,
+            31.0,
+            29.25,
+            2.25,
+            &resources.brush_text_white,
+        );
+        fill_diamond(
+            &self.d2d_factory,
+            target,
+            26.5,
+            24.75,
+            2.25,
+            &resources.brush_text_white,
+        );
+        fill_diamond(
+            &self.d2d_factory,
+            target,
+            35.5,
+            24.75,
+            2.25,
+            &resources.brush_text_white,
+        );
+
         draw_text_str(
             target,
             "TIDAL Discord RPC",
             &self.formats.header,
             D2D_RECT_F {
-                left: 24.0,
+                left: 46.0,
                 top: 18.0,
                 right: 220.0,
                 bottom: 36.0,
@@ -1184,9 +1236,15 @@ impl FlyoutState {
                 }
                 LRESULT(0)
             }
-            WM_APP_STATE_CHANGED => {
+            WM_APP_STATE_CHANGED | WM_APP_THEME_CHANGED => {
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
+            WM_SETTINGCHANGE => {
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_THEME_CHANGED, WPARAM(0), LPARAM(0));
                 }
                 LRESULT(0)
             }
@@ -1416,6 +1474,29 @@ fn draw_rounded(
     };
     unsafe {
         target.DrawRoundedRectangle(&rrect, brush, stroke, None);
+    }
+}
+
+fn fill_diamond(
+    factory: &ID2D1Factory,
+    target: &ID2D1HwndRenderTarget,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    unsafe {
+        if let Ok(geometry) = factory.CreatePathGeometry()
+            && let Ok(sink) = geometry.Open()
+        {
+            sink.BeginFigure(Vector2::new(cx, cy - r), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2::new(cx + r, cy));
+            sink.AddLine(Vector2::new(cx, cy + r));
+            sink.AddLine(Vector2::new(cx - r, cy));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            let _ = sink.Close();
+            target.FillGeometry(&geometry, brush, None::<&ID2D1Brush>);
+        }
     }
 }
 

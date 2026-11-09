@@ -23,7 +23,7 @@ use artwork::{ArtworkCache, ArtworkRequest, ArtworkResult, ArtworkWorker, CacheL
 use config::{AppConfig, ArtworkProvider};
 use discord::DiscordPresence;
 use media::{MediaEvent, PlaybackState, TidalMedia, Track, TrackKey};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use ui::UiStatusSnapshot;
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, TranslateMessage,
@@ -31,6 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const DEFAULT_DISCORD_APP_ID: &str = "584458858731405315";
 const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
+const LOGO_TRAY_DARK_TASKBAR_SVG: &str = include_str!("../assets/logo-tray.svg");
+const LOGO_TRAY_LIGHT_TASKBAR_SVG: &str = include_str!("../assets/logo-tray-light.svg");
 
 #[derive(Clone, Debug)]
 pub(crate) enum AppEvent {
@@ -79,9 +81,10 @@ fn main() -> Result<()> {
         }
     });
 
+    let initial_light_theme = config::is_system_light_theme();
     let tray = TrayIconBuilder::new()
         .with_tooltip("TIDAL Discord RPC")
-        .with_icon(tidal_icon()?)
+        .with_icon(tray_icon_for_theme(initial_light_theme)?)
         .build()?;
 
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -100,7 +103,7 @@ fn main() -> Result<()> {
         }
     }));
 
-    run_message_loop();
+    run_message_loop(&tray, initial_light_theme);
     TrayIconEvent::set_event_handler::<fn(TrayIconEvent)>(None);
     drop(flyout);
     drop(tray);
@@ -454,9 +457,18 @@ fn resolve_artwork(
     }
 }
 
-fn run_message_loop() {
+fn run_message_loop(tray: &TrayIcon, mut current_light_theme: bool) {
     let mut message = MSG::default();
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        if message.message == ui::WM_APP_THEME_CHANGED {
+            let is_light = config::is_system_light_theme();
+            if is_light != current_light_theme {
+                current_light_theme = is_light;
+                if let Ok(icon) = tray_icon_for_theme(is_light) {
+                    let _ = tray.set_icon(Some(icon));
+                }
+            }
+        }
         unsafe {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
@@ -464,22 +476,241 @@ fn run_message_loop() {
     }
 }
 
-fn tidal_icon() -> Result<Icon> {
-    const SIZE: u32 = 32;
-    let mut rgba = vec![0_u8; (SIZE * SIZE * 4) as usize];
-    for center_y in [10_i32, 20] {
-        for center_x in [10_i32, 20] {
-            for y in 0..SIZE as i32 {
-                for x in 0..SIZE as i32 {
-                    if (x - center_x).abs() + (y - center_y).abs() <= 5 {
-                        let offset = ((y as u32 * SIZE + x as u32) * 4) as usize;
-                        rgba[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
+fn tray_icon_for_theme(light_theme: bool) -> Result<Icon> {
+    let svg = if light_theme {
+        LOGO_TRAY_LIGHT_TASKBAR_SVG
+    } else {
+        LOGO_TRAY_DARK_TASKBAR_SVG
+    };
+    let rgba = render_tray_svg_rgba(svg)?;
+    Ok(Icon::from_rgba(rgba, 32, 32)?)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SvgPoint {
+    x: f32,
+    y: f32,
+}
+
+#[derive(Clone, Debug)]
+struct SvgPolygon {
+    points: Vec<SvgPoint>,
+    color: [u8; 3],
+}
+
+fn extract_attribute<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let mut remainder = tag;
+    while let Some(idx) = remainder.find(attr) {
+        let candidate = &remainder[idx + attr.len()..];
+        let trimmed = candidate.trim_start();
+        if let Some(after_eq) = trimmed.strip_prefix('=') {
+            let after_quote = after_eq.trim_start().strip_prefix('"')?;
+            let end_quote = after_quote.find('"')?;
+            return Some(&after_quote[..end_quote]);
+        }
+        remainder = &remainder[idx + attr.len()..];
+    }
+    None
+}
+
+fn parse_svg_color(fill: &str) -> Result<[u8; 3]> {
+    let trimmed = fill.trim();
+    if trimmed.eq_ignore_ascii_case("white") {
+        return Ok([255, 255, 255]);
+    }
+    if let Some(hex) = trimmed.strip_prefix('#')
+        && hex.len() == 6
+    {
+        let r = u8::from_str_radix(&hex[0..2], 16)?;
+        let g = u8::from_str_radix(&hex[2..4], 16)?;
+        let b = u8::from_str_radix(&hex[4..6], 16)?;
+        return Ok([r, g, b]);
+    }
+    anyhow::bail!("Unsupported SVG fill color: {trimmed}");
+}
+
+fn parse_svg_path_d(d: &str) -> Result<Vec<SvgPoint>> {
+    let mut points = Vec::new();
+    let mut num_buf = String::new();
+    let mut coords = Vec::new();
+
+    let flush_num = |buf: &mut String, coords: &mut Vec<f32>| -> Result<()> {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            let val = trimmed.parse::<f32>()?;
+            coords.push(val);
+            buf.clear();
+        }
+        Ok(())
+    };
+
+    for ch in d.chars() {
+        if ch.is_ascii_alphabetic() {
+            flush_num(&mut num_buf, &mut coords)?;
+            if !coords.is_empty() {
+                for &[x, y] in coords.as_chunks::<2>().0 {
+                    points.push(SvgPoint { x, y });
+                }
+                coords.clear();
+            }
+        } else if ch == '-' && !num_buf.is_empty() && !num_buf.ends_with(['e', 'E']) {
+            flush_num(&mut num_buf, &mut coords)?;
+            num_buf.push('-');
+        } else if ch == ',' || ch.is_whitespace() {
+            flush_num(&mut num_buf, &mut coords)?;
+        } else {
+            num_buf.push(ch);
+        }
+    }
+    flush_num(&mut num_buf, &mut coords)?;
+    if !coords.is_empty() {
+        for &[x, y] in coords.as_chunks::<2>().0 {
+            points.push(SvgPoint { x, y });
+        }
+    }
+
+    if points.len() > 1
+        && let (Some(first), Some(last)) = (points.first(), points.last())
+        && (first.x - last.x).abs() < 1e-4
+        && (first.y - last.y).abs() < 1e-4
+    {
+        points.pop();
+    }
+
+    Ok(points)
+}
+
+fn parse_svg_polygons(svg: &str) -> Result<Vec<SvgPolygon>> {
+    let mut polygons = Vec::new();
+    let mut remainder = svg;
+
+    while let Some(start_idx) = remainder.find("<path") {
+        let after_tag = &remainder[start_idx + 5..];
+        let Some(end_idx) = after_tag.find("/>").or_else(|| after_tag.find('>')) else {
+            break;
+        };
+        let tag_content = &after_tag[..end_idx];
+        remainder = &after_tag[end_idx..];
+
+        let d_val =
+            extract_attribute(tag_content, "d").context("missing 'd' attribute in svg path")?;
+        let fill_val = extract_attribute(tag_content, "fill")
+            .context("missing 'fill' attribute in svg path")?;
+
+        let points = parse_svg_path_d(d_val)?;
+        let color = parse_svg_color(fill_val)?;
+        if points.len() >= 3 {
+            polygons.push(SvgPolygon { points, color });
+        }
+    }
+
+    Ok(polygons)
+}
+
+fn point_in_polygon(px: f32, py: f32, polygon: &[SvgPoint]) -> bool {
+    let mut inside = false;
+    let n = polygon.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let pi = &polygon[i];
+        let pj = &polygon[j];
+        if ((pi.y > py) != (pj.y > py))
+            && (px < (pj.x - pi.x).mul_add((py - pi.y) / (pj.y - pi.y), pi.x))
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+fn render_tray_svg_rgba(svg: &str) -> Result<Vec<u8>> {
+    const SIZE: usize = 32;
+    const SAMPLES: usize = 8;
+    const TOTAL_SAMPLES: usize = SAMPLES * SAMPLES;
+
+    let polygons = parse_svg_polygons(svg)?;
+    let mut rgba = vec![0_u8; SIZE * SIZE * 4];
+
+    for y in 0..SIZE {
+        let y_f = f32::from(y as u8);
+        for x in 0..SIZE {
+            let x_f = f32::from(x as u8);
+            let mut covered_samples = 0_usize;
+            let mut sum_r = 0_u32;
+            let mut sum_g = 0_u32;
+            let mut sum_b = 0_u32;
+
+            for sy in 0..SAMPLES {
+                let py = (f32::from(sy as u8) + 0.5).mul_add(0.125, y_f);
+                for sx in 0..SAMPLES {
+                    let px = (f32::from(sx as u8) + 0.5).mul_add(0.125, x_f);
+
+                    for poly in polygons.iter().rev() {
+                        if point_in_polygon(px, py, &poly.points) {
+                            covered_samples += 1;
+                            sum_r += u32::from(poly.color[0]);
+                            sum_g += u32::from(poly.color[1]);
+                            sum_b += u32::from(poly.color[2]);
+                            break;
+                        }
                     }
                 }
             }
+
+            if covered_samples > 0 {
+                let cov = covered_samples as u32;
+                let r = ((sum_r + (cov / 2)) / cov) as u8;
+                let g = ((sum_g + (cov / 2)) / cov) as u8;
+                let b = ((sum_b + (cov / 2)) / cov) as u8;
+                let a = (((covered_samples * 255) + (TOTAL_SAMPLES / 2)) / TOTAL_SAMPLES) as u8;
+
+                let offset = (y * SIZE + x) * 4;
+                rgba[offset..offset + 4].copy_from_slice(&[r, g, b, a]);
+            }
         }
     }
-    Ok(Icon::from_rgba(rgba, SIZE, SIZE)?)
+
+    Ok(rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn get_pixel(rgba: &[u8], x: usize, y: usize) -> [u8; 4] {
+        let offset = (y * 32 + x) * 4;
+        [
+            rgba[offset],
+            rgba[offset + 1],
+            rgba[offset + 2],
+            rgba[offset + 3],
+        ]
+    }
+
+    #[test]
+    fn render_tray_dark_taskbar_svg() {
+        let rgba = render_tray_svg_rgba(LOGO_TRAY_DARK_TASKBAR_SVG).expect("render dark tray svg");
+        assert_eq!(get_pixel(&rgba, 16, 12), [88, 101, 242, 255]);
+        assert_eq!(get_pixel(&rgba, 16, 20), [255, 255, 255, 255]);
+        assert_eq!(get_pixel(&rgba, 8, 12), [255, 255, 255, 255]);
+        assert_eq!(get_pixel(&rgba, 24, 12), [255, 255, 255, 255]);
+        assert_eq!(get_pixel(&rgba, 0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn render_tray_light_taskbar_svg() {
+        let rgba =
+            render_tray_svg_rgba(LOGO_TRAY_LIGHT_TASKBAR_SVG).expect("render light tray svg");
+        assert_eq!(get_pixel(&rgba, 16, 12), [88, 101, 242, 255]);
+        assert_eq!(get_pixel(&rgba, 16, 20), [16, 15, 13, 255]);
+        assert_eq!(get_pixel(&rgba, 8, 12), [16, 15, 13, 255]);
+        assert_eq!(get_pixel(&rgba, 24, 12), [16, 15, 13, 255]);
+        assert_eq!(get_pixel(&rgba, 0, 0), [0, 0, 0, 0]);
+    }
 }
 
 #[derive(Debug)]

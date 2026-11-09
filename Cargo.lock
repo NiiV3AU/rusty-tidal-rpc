@@ -1078,6 +1078,7 @@ dependencies = [
  "tray-icon",
  "windows",
  "windows-future",
+ "windows-numerics",
 ]
 
 [[package]]
