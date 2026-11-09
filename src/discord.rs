@@ -149,12 +149,10 @@ impl DiscordPresence {
     }
 
     pub(crate) fn clear(&mut self) {
-        if self.connected && self.last_snapshot.is_some() {
-            if self.client.clear_activity().is_err() {
-                self.connected = false;
-            }
-            self.last_snapshot = None;
+        if self.connected && self.last_snapshot.is_some() && self.client.clear_activity().is_err() {
+            self.connected = false;
         }
+        self.last_snapshot = None;
     }
 
     fn ensure_connected(&mut self) -> bool {
@@ -171,6 +169,12 @@ impl DiscordPresence {
     }
 }
 
+impl Drop for DiscordPresence {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 fn unix_ms(time: SystemTime) -> i64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -183,7 +187,12 @@ fn format_duration(milliseconds: i64) -> String {
 }
 
 fn truncate(value: &str, max_chars: usize) -> String {
-    value.chars().take(max_chars).collect()
+    let truncated: String = value.chars().take(max_chars).collect();
+    match truncated.chars().count() {
+        0 => "  ".to_owned(),
+        1 => format!("{truncated} "),
+        _ => truncated,
+    }
 }
 
 fn percent_encode(value: &str) -> String {
@@ -292,6 +301,14 @@ mod tests {
     }
 
     #[test]
+    fn truncate_handles_short_strings() {
+        assert_eq!(truncate("", 128), "  ");
+        assert_eq!(truncate("i", 128), "i ");
+        assert_eq!(truncate("?", 128), "? ");
+        assert_eq!(truncate("normal title", 128), "normal title");
+    }
+
+    #[test]
     fn clear_resets_snapshot() {
         let mut presence = DiscordPresence::new("test_app_id".into());
         let track = Track {
@@ -307,8 +324,30 @@ mod tests {
         let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
         let snap0 = PresenceSnapshot::from_track(&track, 1_000_000);
         presence.set_last_snapshot_for_test(snap0, t0);
-        // Note: connected is false in mock, clear resets last_snapshot
-        presence.last_snapshot = None;
+        presence.clear();
+        assert!(presence.last_snapshot.is_none());
+    }
+
+    #[test]
+    fn clear_resets_snapshot_even_when_disconnected() {
+        let mut presence = DiscordPresence::new("test_app_id".into());
+        let track = Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            state: PlaybackState::Playing,
+            position_ms: 10_000,
+            duration_ms: 200_000,
+            timeline_updated_unix_ms: 1_000_000,
+            artwork_url: None,
+        };
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let snap0 = PresenceSnapshot::from_track(&track, 1_000_000);
+        presence.set_last_snapshot_for_test(snap0, t0);
+        assert!(presence.last_snapshot.is_some());
+        assert!(!presence.connected);
+
+        presence.clear();
         assert!(presence.last_snapshot.is_none());
     }
 }
