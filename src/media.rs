@@ -1,4 +1,8 @@
-use std::{sync::Arc, thread, time::Duration};
+use std::{
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
 use windows::Foundation::TypedEventHandler;
@@ -6,9 +10,37 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as WinStatus,
 };
+use windows_future::{AsyncOperationCompletedHandler, IAsyncOperation};
 
 const TICKS_PER_MILLISECOND: i64 = 10_000;
 const WINDOWS_TO_UNIX_EPOCH_MS: i64 = 11_644_473_600_000;
+const WINRT_OP_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+fn await_winrt_op<T: windows::core::RuntimeType>(
+    op: &IAsyncOperation<T>,
+    timeout: Duration,
+) -> Result<T> {
+    let (tx, rx) = mpsc::sync_channel::<()>(1);
+    op.SetCompleted(&AsyncOperationCompletedHandler::new(
+        move |_sender, _status| {
+            let _ = tx.try_send(());
+            Ok(())
+        },
+    ))?;
+    match rx.recv_timeout(timeout) {
+        Ok(()) => Ok(op.GetResults()?),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let _ = op.Cancel();
+            anyhow::bail!(
+                "Windows media operation timed out after {} ms",
+                timeout.as_millis()
+            )
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            anyhow::bail!("Windows media operation callback disconnected")
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PlaybackState {
@@ -82,9 +114,9 @@ impl TidalMedia {
     where
         F: Fn(MediaEvent) + Send + Sync + 'static,
     {
-        let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?
-            .join()
-            .context("Windows denied global media-session access")?;
+        let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?;
+        let manager = await_winrt_op(&op, WINRT_OP_TIMEOUT)
+            .context("Windows denied or timed out global media-session access")?;
 
         let on_event = Arc::new(on_event);
         let cb = Arc::clone(&on_event);
@@ -146,17 +178,31 @@ impl TidalMedia {
 
         let cb2 = Arc::clone(&self.on_event);
         let media_props_token =
-            session.MediaPropertiesChanged(&TypedEventHandler::new(move |_sender, _args| {
+            match session.MediaPropertiesChanged(&TypedEventHandler::new(move |_sender, _args| {
                 cb2(MediaEvent::MediaPropertiesChanged);
                 Ok(())
-            }))?;
+            })) {
+                Ok(token) => token,
+                Err(err) => {
+                    let _ = session.RemovePlaybackInfoChanged(playback_token);
+                    return Err(err.into());
+                }
+            };
 
         let cb3 = Arc::clone(&self.on_event);
-        let timeline_token =
-            session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_sender, _args| {
+        let timeline_token = match session.TimelinePropertiesChanged(&TypedEventHandler::new(
+            move |_sender, _args| {
                 cb3(MediaEvent::TimelinePropertiesChanged);
                 Ok(())
-            }))?;
+            },
+        )) {
+            Ok(token) => token,
+            Err(err) => {
+                let _ = session.RemoveMediaPropertiesChanged(media_props_token);
+                let _ = session.RemovePlaybackInfoChanged(playback_token);
+                return Err(err.into());
+            }
+        };
 
         self.session_tokens = Some(SessionTokens {
             playback: playback_token,
@@ -248,13 +294,14 @@ impl TidalMedia {
             _ => return Ok(None),
         };
 
-        let mut properties = session.TryGetMediaPropertiesAsync()?.join()?;
+        let props_op = session.TryGetMediaPropertiesAsync()?;
+        let mut properties = await_winrt_op(&props_op, WINRT_OP_TIMEOUT)?;
         let mut title = properties.Title()?.to_string();
         if title.trim().is_empty() {
             for _ in 0..3 {
                 thread::sleep(Duration::from_millis(50));
                 if let Ok(async_op) = session.TryGetMediaPropertiesAsync()
-                    && let Ok(props) = async_op.join()
+                    && let Ok(props) = await_winrt_op(&async_op, WINRT_OP_TIMEOUT)
                     && let Ok(t) = props.Title()
                 {
                     let s = t.to_string();
@@ -283,10 +330,7 @@ impl TidalMedia {
 
         let artist = properties.Artist()?.to_string();
         let album_artist = properties.AlbumArtist()?.to_string();
-        let subtitle = properties
-            .Subtitle()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
+        let subtitle = properties.Subtitle().map_or_default(|s| s.to_string());
 
         let artist = resolve_display_artist(&artist, &album_artist, &subtitle, &title);
 
@@ -329,7 +373,13 @@ pub(crate) fn resolve_display_artist(
         || norm_album_artist == "soundtrack"
         || norm_album_artist.is_empty();
 
-    if !is_generic && count_artist_separators(album_artist) > count_artist_separators(&resolved) {
+    if !is_generic
+        && !resolved.is_empty()
+        && album_artist
+            .to_lowercase()
+            .contains(&resolved.to_lowercase())
+        && count_artist_separators(album_artist) > count_artist_separators(&resolved)
+    {
         resolved = album_artist.trim().to_string();
     }
 
@@ -557,5 +607,12 @@ mod tests {
             extract_featured_from_title("Song (Remastered) (feat. Artist)"),
             Some("Artist".to_string())
         );
+    }
+
+    #[test]
+    fn resolve_display_artist_does_not_overwrite_unrelated_guest_artist() {
+        let resolved =
+            resolve_display_artist("Guest Artist", "Tyler, The Creator", "", "Album Track");
+        assert_eq!(resolved, "Guest Artist");
     }
 }

@@ -39,6 +39,7 @@ impl ArtworkProvider {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) const fn short_badge(self) -> &'static str {
         match self {
             Self::Tidal => "TIDAL",
@@ -306,6 +307,17 @@ fn load_presence_enabled_in(subkey: PCWSTR, value_name: PCWSTR) -> bool {
     }
 }
 
+fn write_reg_dword(hkey: HKEY, value_name: PCWSTR, val: u32) -> Result<()> {
+    let bytes: &[u8] =
+        unsafe { std::slice::from_raw_parts((&raw const val).cast::<u8>(), size_of::<u32>()) };
+    let set_status = unsafe { RegSetValueExW(hkey, value_name, None, REG_DWORD, Some(bytes)) };
+    if set_status != ERROR_SUCCESS {
+        anyhow::bail!("Failed to save registry DWORD: {set_status:?}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn save_presence_enabled_in(subkey: PCWSTR, value_name: PCWSTR, enabled: bool) -> Result<()> {
     let mut raw_hkey = HKEY::default();
     let status = unsafe {
@@ -325,16 +337,62 @@ fn save_presence_enabled_in(subkey: PCWSTR, value_name: PCWSTR, enabled: bool) -
         anyhow::bail!("Failed to create/open app registry key: {status:?}");
     }
     let hkey = RegKey(raw_hkey);
+    write_reg_dword(hkey.0, value_name, u32::from(enabled))
+}
 
-    let val: u32 = u32::from(enabled);
-    let bytes: &[u8] =
-        unsafe { std::slice::from_raw_parts((&raw const val).cast::<u8>(), size_of::<u32>()) };
-    let set_status = unsafe { RegSetValueExW(hkey.0, value_name, None, REG_DWORD, Some(bytes)) };
-
-    if set_status != ERROR_SUCCESS {
-        anyhow::bail!("Failed to save presence enabled state: {set_status:?}");
+fn decode_reg_sz_u16(raw_u16: &[u16], byte_len: u32) -> Option<String> {
+    if !byte_len.is_multiple_of(size_of::<u16>() as u32) {
+        return None;
     }
-    Ok(())
+    let count = (byte_len as usize) / size_of::<u16>();
+    let mut slice = raw_u16.get(..count)?;
+    while let Some((&0, rest)) = slice.split_last() {
+        slice = rest;
+    }
+    String::from_utf16(slice).ok()
+}
+
+fn read_reg_sz(hkey: HKEY, value_name: PCWSTR) -> Option<String> {
+    const MAX_CONFIG_BYTES: u32 = 64 * 1024;
+    let mut val_type = REG_VALUE_TYPE::default();
+    let mut data_len = 0u32;
+    let query_len_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name,
+            None,
+            Some(&raw mut val_type),
+            None,
+            Some(&raw mut data_len),
+        )
+    };
+    if query_len_status != ERROR_SUCCESS
+        || val_type != REG_SZ
+        || data_len < size_of::<u16>() as u32
+        || data_len > MAX_CONFIG_BYTES
+        || !data_len.is_multiple_of(size_of::<u16>() as u32)
+    {
+        return None;
+    }
+
+    let u16_count = (data_len as usize).div_ceil(size_of::<u16>());
+    let mut u16_buf = vec![0u16; u16_count];
+    let mut buf_bytes = (u16_buf.len() * size_of::<u16>()) as u32;
+    let query_data_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name,
+            None,
+            Some(&raw mut val_type),
+            Some(u16_buf.as_mut_ptr().cast::<u8>()),
+            Some(&raw mut buf_bytes),
+        )
+    };
+    if query_data_status != ERROR_SUCCESS || val_type != REG_SZ {
+        return None;
+    }
+
+    decode_reg_sz_u16(&u16_buf, buf_bytes)
 }
 
 fn load_config_in(subkey: PCWSTR, json_val_name: PCWSTR, legacy_enabled_val: PCWSTR) -> AppConfig {
@@ -350,44 +408,10 @@ fn load_config_in(subkey: PCWSTR, json_val_name: PCWSTR, legacy_enabled_val: PCW
     };
     if status == ERROR_SUCCESS {
         let hkey = RegKey(raw_hkey);
-        let mut val_type = REG_VALUE_TYPE::default();
-        let mut data_len = 0u32;
-        let query_len_status = unsafe {
-            RegQueryValueExW(
-                hkey.0,
-                json_val_name,
-                None,
-                Some(&raw mut val_type),
-                None,
-                Some(&raw mut data_len),
-            )
-        };
-        if query_len_status == ERROR_SUCCESS
-            && val_type == REG_SZ
-            && data_len >= size_of::<u16>() as u32
+        if let Some(json_str) = read_reg_sz(hkey.0, json_val_name)
+            && let Ok(cfg) = serde_json::from_str::<AppConfig>(&json_str)
         {
-            let u16_count = (data_len as usize) / size_of::<u16>();
-            let mut u16_buf = vec![0u16; u16_count];
-            let query_data_status = unsafe {
-                RegQueryValueExW(
-                    hkey.0,
-                    json_val_name,
-                    None,
-                    Some(&raw mut val_type),
-                    Some(u16_buf.as_mut_ptr().cast::<u8>()),
-                    Some(&raw mut data_len),
-                )
-            };
-            if query_data_status == ERROR_SUCCESS {
-                while u16_buf.last() == Some(&0) {
-                    u16_buf.pop();
-                }
-                if let Ok(json_str) = String::from_utf16(&u16_buf)
-                    && let Ok(cfg) = serde_json::from_str::<AppConfig>(&json_str)
-                {
-                    return cfg.sanitized();
-                }
-            }
+            return cfg.sanitized();
         }
     }
 
@@ -435,7 +459,11 @@ fn save_config_in(
         anyhow::bail!("Failed to save config JSON: {set_status:?}");
     }
 
-    save_presence_enabled_in(subkey, legacy_enabled_val, sanitized.presence_enabled)?;
+    write_reg_dword(
+        hkey.0,
+        legacy_enabled_val,
+        u32::from(sanitized.presence_enabled),
+    )?;
 
     Ok(())
 }
@@ -498,39 +526,35 @@ mod tests {
     use super::*;
     use windows::Win32::System::Registry::RegDeleteKeyW;
 
-    const TEST_PARENT_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests");
-    const AUTOSTART_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\Autostart");
-    const PRESENCE_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\Presence");
-    const CONFIG_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\ConfigJson");
-    const PERSONALIZE_TEST_KEY: PCWSTR = w!(r"Software\tidal-discord-rpc\Tests\Personalize");
-
     const AUTOSTART_TEST_VAL: PCWSTR = w!("AutostartTestVal");
     const PRESENCE_TEST_VAL: PCWSTR = w!("PresenceEnabledTestVal");
     const CONFIG_TEST_JSON_VAL: PCWSTR = w!("ConfigJsonTestVal");
     const CONFIG_TEST_LEGACY_VAL: PCWSTR = w!("PresenceEnabledTestVal");
     const PERSONALIZE_TEST_VAL: PCWSTR = w!("SystemUsesLightThemeTestVal");
 
+    fn pid_subkey(leaf: &str) -> Vec<u16> {
+        let mut wide: Vec<u16> = format!(
+            r"Software\tidal-discord-rpc\Tests-{}\{}",
+            std::process::id(),
+            leaf
+        )
+        .encode_utf16()
+        .collect();
+        wide.push(0);
+        wide
+    }
+
+    fn pid_parent_key() -> Vec<u16> {
+        let mut wide: Vec<u16> =
+            format!(r"Software\tidal-discord-rpc\Tests-{}", std::process::id())
+                .encode_utf16()
+                .collect();
+        wide.push(0);
+        wide
+    }
+
     fn cleanup_test_key(subkey: PCWSTR, value_name: PCWSTR) {
-        let mut raw_hkey = HKEY::default();
-        if unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                subkey,
-                None,
-                KEY_SET_VALUE,
-                &raw mut raw_hkey,
-            )
-        } == ERROR_SUCCESS
-        {
-            let hkey = RegKey(raw_hkey);
-            unsafe {
-                let _ = RegDeleteValueW(hkey.0, value_name);
-            }
-        }
-        unsafe {
-            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey);
-            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, TEST_PARENT_KEY);
-        }
+        cleanup_test_key_with_values(subkey, &[value_name]);
     }
 
     fn cleanup_test_key_with_values(subkey: PCWSTR, value_names: &[PCWSTR]) {
@@ -552,54 +576,41 @@ mod tests {
                 }
             }
         }
+        let parent = pid_parent_key();
         unsafe {
             let _ = RegDeleteKeyW(HKEY_CURRENT_USER, subkey);
-            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, TEST_PARENT_KEY);
+            let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(parent.as_ptr()));
         }
     }
 
     #[test]
     fn autostart_toggle_roundtrip() {
-        cleanup_test_key(AUTOSTART_TEST_KEY, AUTOSTART_TEST_VAL);
+        let key_w = pid_subkey("Autostart");
+        let subkey = PCWSTR(key_w.as_ptr());
+        cleanup_test_key(subkey, AUTOSTART_TEST_VAL);
 
-        assert!(!is_autostart_enabled_in(
-            AUTOSTART_TEST_KEY,
-            AUTOSTART_TEST_VAL
-        ));
-        assert!(set_autostart_in(AUTOSTART_TEST_KEY, AUTOSTART_TEST_VAL, true).is_ok());
-        assert!(is_autostart_enabled_in(
-            AUTOSTART_TEST_KEY,
-            AUTOSTART_TEST_VAL
-        ));
-        assert!(set_autostart_in(AUTOSTART_TEST_KEY, AUTOSTART_TEST_VAL, false).is_ok());
-        assert!(!is_autostart_enabled_in(
-            AUTOSTART_TEST_KEY,
-            AUTOSTART_TEST_VAL
-        ));
+        assert!(!is_autostart_enabled_in(subkey, AUTOSTART_TEST_VAL));
+        assert!(set_autostart_in(subkey, AUTOSTART_TEST_VAL, true).is_ok());
+        assert!(is_autostart_enabled_in(subkey, AUTOSTART_TEST_VAL));
+        assert!(set_autostart_in(subkey, AUTOSTART_TEST_VAL, false).is_ok());
+        assert!(!is_autostart_enabled_in(subkey, AUTOSTART_TEST_VAL));
 
-        cleanup_test_key(AUTOSTART_TEST_KEY, AUTOSTART_TEST_VAL);
+        cleanup_test_key(subkey, AUTOSTART_TEST_VAL);
     }
 
     #[test]
     fn presence_enabled_persistence_roundtrip() {
-        cleanup_test_key(PRESENCE_TEST_KEY, PRESENCE_TEST_VAL);
+        let key_w = pid_subkey("Presence");
+        let subkey = PCWSTR(key_w.as_ptr());
+        cleanup_test_key(subkey, PRESENCE_TEST_VAL);
 
-        assert!(load_presence_enabled_in(
-            PRESENCE_TEST_KEY,
-            PRESENCE_TEST_VAL
-        ));
-        assert!(save_presence_enabled_in(PRESENCE_TEST_KEY, PRESENCE_TEST_VAL, false).is_ok());
-        assert!(!load_presence_enabled_in(
-            PRESENCE_TEST_KEY,
-            PRESENCE_TEST_VAL
-        ));
-        assert!(save_presence_enabled_in(PRESENCE_TEST_KEY, PRESENCE_TEST_VAL, true).is_ok());
-        assert!(load_presence_enabled_in(
-            PRESENCE_TEST_KEY,
-            PRESENCE_TEST_VAL
-        ));
+        assert!(load_presence_enabled_in(subkey, PRESENCE_TEST_VAL));
+        assert!(save_presence_enabled_in(subkey, PRESENCE_TEST_VAL, false).is_ok());
+        assert!(!load_presence_enabled_in(subkey, PRESENCE_TEST_VAL));
+        assert!(save_presence_enabled_in(subkey, PRESENCE_TEST_VAL, true).is_ok());
+        assert!(load_presence_enabled_in(subkey, PRESENCE_TEST_VAL));
 
-        cleanup_test_key(PRESENCE_TEST_KEY, PRESENCE_TEST_VAL);
+        cleanup_test_key(subkey, PRESENCE_TEST_VAL);
     }
 
     #[test]
@@ -695,16 +706,11 @@ mod tests {
 
     #[test]
     fn config_json_roundtrip() {
-        cleanup_test_key_with_values(
-            CONFIG_TEST_KEY,
-            &[CONFIG_TEST_JSON_VAL, CONFIG_TEST_LEGACY_VAL],
-        );
+        let key_w = pid_subkey("ConfigJson");
+        let subkey = PCWSTR(key_w.as_ptr());
+        cleanup_test_key_with_values(subkey, &[CONFIG_TEST_JSON_VAL, CONFIG_TEST_LEGACY_VAL]);
 
-        let default_loaded = load_config_in(
-            CONFIG_TEST_KEY,
-            CONFIG_TEST_JSON_VAL,
-            CONFIG_TEST_LEGACY_VAL,
-        );
+        let default_loaded = load_config_in(subkey, CONFIG_TEST_JSON_VAL, CONFIG_TEST_LEGACY_VAL);
         assert_eq!(default_loaded, AppConfig::default());
 
         let custom = AppConfig {
@@ -731,7 +737,7 @@ mod tests {
 
         assert!(
             save_config_in(
-                CONFIG_TEST_KEY,
+                subkey,
                 CONFIG_TEST_JSON_VAL,
                 CONFIG_TEST_LEGACY_VAL,
                 &custom
@@ -739,46 +745,35 @@ mod tests {
             .is_ok()
         );
 
-        let loaded = load_config_in(
-            CONFIG_TEST_KEY,
-            CONFIG_TEST_JSON_VAL,
-            CONFIG_TEST_LEGACY_VAL,
-        );
+        let loaded = load_config_in(subkey, CONFIG_TEST_JSON_VAL, CONFIG_TEST_LEGACY_VAL);
         assert_eq!(loaded, custom.sanitized());
         assert_eq!(loaded.custom_country_code.as_deref(), Some("GB"));
         assert!(!loaded.presence_enabled);
-        assert!(!load_presence_enabled_in(
-            CONFIG_TEST_KEY,
-            CONFIG_TEST_LEGACY_VAL
-        ));
+        assert!(!load_presence_enabled_in(subkey, CONFIG_TEST_LEGACY_VAL));
 
-        cleanup_test_key_with_values(
-            CONFIG_TEST_KEY,
-            &[CONFIG_TEST_JSON_VAL, CONFIG_TEST_LEGACY_VAL],
-        );
+        cleanup_test_key_with_values(subkey, &[CONFIG_TEST_JSON_VAL, CONFIG_TEST_LEGACY_VAL]);
     }
 
     #[test]
     fn system_light_theme_detection_roundtrip() {
-        cleanup_test_key(PERSONALIZE_TEST_KEY, PERSONALIZE_TEST_VAL);
+        let key_w = pid_subkey("Personalize");
+        let subkey = PCWSTR(key_w.as_ptr());
+        cleanup_test_key(subkey, PERSONALIZE_TEST_VAL);
 
-        assert!(!is_system_light_theme_in(
-            PERSONALIZE_TEST_KEY,
-            PERSONALIZE_TEST_VAL
-        ));
-        assert!(save_presence_enabled_in(PERSONALIZE_TEST_KEY, PERSONALIZE_TEST_VAL, true).is_ok());
-        assert!(is_system_light_theme_in(
-            PERSONALIZE_TEST_KEY,
-            PERSONALIZE_TEST_VAL
-        ));
-        assert!(
-            save_presence_enabled_in(PERSONALIZE_TEST_KEY, PERSONALIZE_TEST_VAL, false).is_ok()
-        );
-        assert!(!is_system_light_theme_in(
-            PERSONALIZE_TEST_KEY,
-            PERSONALIZE_TEST_VAL
-        ));
+        assert!(!is_system_light_theme_in(subkey, PERSONALIZE_TEST_VAL));
+        assert!(save_presence_enabled_in(subkey, PERSONALIZE_TEST_VAL, true).is_ok());
+        assert!(is_system_light_theme_in(subkey, PERSONALIZE_TEST_VAL));
+        assert!(save_presence_enabled_in(subkey, PERSONALIZE_TEST_VAL, false).is_ok());
+        assert!(!is_system_light_theme_in(subkey, PERSONALIZE_TEST_VAL));
 
-        cleanup_test_key(PERSONALIZE_TEST_KEY, PERSONALIZE_TEST_VAL);
+        cleanup_test_key(subkey, PERSONALIZE_TEST_VAL);
+    }
+
+    #[test]
+    fn decode_reg_sz_u16_rejects_odd_byte_length_and_strips_nuls() {
+        let encoded: Vec<u16> = "{}\0\0".encode_utf16().collect();
+        assert_eq!(decode_reg_sz_u16(&encoded, 8).as_deref(), Some("{}"));
+        assert_eq!(decode_reg_sz_u16(&encoded, 5), None);
+        assert_eq!(decode_reg_sz_u16(&encoded, 12), None);
     }
 }

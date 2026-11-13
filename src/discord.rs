@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discord_rich_presence::{
     DiscordIpc, DiscordIpcClient,
@@ -6,11 +6,14 @@ use discord_rich_presence::{
 };
 
 use crate::{
+    artwork::is_valid_artwork_url,
     config::{AppConfig, PauseBehavior, StatusDisplayMode},
     media::{PlaybackState, Track},
 };
 
 const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
+const SEEK_DRIFT_THRESHOLD_MS: u64 = 2_000;
+const MAX_BUTTON_URL_LEN: usize = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TrackMetadataKey {
@@ -56,7 +59,8 @@ pub(crate) struct DiscordPresence {
     client: DiscordIpcClient,
     connected: bool,
     last_snapshot: Option<PresenceSnapshot>,
-    last_update: SystemTime,
+    last_update: Option<Instant>,
+    last_start_unix_ms: Option<i64>,
 }
 
 impl DiscordPresence {
@@ -65,7 +69,8 @@ impl DiscordPresence {
             client: DiscordIpcClient::new(app_id),
             connected: false,
             last_snapshot: None,
-            last_update: UNIX_EPOCH,
+            last_update: None,
+            last_start_unix_ms: None,
         }
     }
 
@@ -73,26 +78,39 @@ impl DiscordPresence {
         self.connected
     }
 
-    pub(crate) fn should_update(&self, snapshot: &PresenceSnapshot, now: SystemTime) -> bool {
-        let state_or_track_changed = match &self.last_snapshot {
-            Some(last) => last != snapshot,
-            None => true,
+    pub(crate) fn should_update(
+        &self,
+        snapshot: &PresenceSnapshot,
+        now: Instant,
+        current_start_unix_ms: Option<i64>,
+    ) -> bool {
+        if !self.connected {
+            return true;
+        }
+        let state_or_track_changed = self.last_snapshot.as_ref() != Some(snapshot);
+        let seek_drifted = match (self.last_start_unix_ms, current_start_unix_ms) {
+            (Some(prev), Some(curr)) => prev.abs_diff(curr) > SEEK_DRIFT_THRESHOLD_MS,
+            _ => false,
         };
-
         let needs_resync = snapshot.state == PlaybackState::Playing
-            && now.duration_since(self.last_update).unwrap_or_default() >= RESYNC_INTERVAL;
+            && self
+                .last_update
+                .is_none_or(|last| now.saturating_duration_since(last) >= RESYNC_INTERVAL);
 
-        state_or_track_changed || needs_resync
+        state_or_track_changed || seek_drifted || needs_resync
     }
 
     #[cfg(test)]
     pub(crate) fn set_last_snapshot_for_test(
         &mut self,
         snapshot: PresenceSnapshot,
-        update_time: SystemTime,
+        update_time: Instant,
+        start_unix_ms: Option<i64>,
     ) {
+        self.connected = true;
         self.last_snapshot = Some(snapshot);
-        self.last_update = update_time;
+        self.last_update = Some(update_time);
+        self.last_start_unix_ms = start_unix_ms;
     }
 
     pub(crate) fn publish(&mut self, track: &Track, config: &AppConfig) {
@@ -104,18 +122,22 @@ impl DiscordPresence {
             return;
         }
 
-        let now = SystemTime::now();
-        let now_ms = unix_ms(now);
+        let now_instant = Instant::now();
+        let now_ms = unix_ms(SystemTime::now());
         let snapshot = PresenceSnapshot::from_track(track, now_ms, config);
+        let position_ms = track.effective_position_ms(now_ms);
+        let current_start_unix_ms = (track.state == PlaybackState::Playing
+            && track.duration_ms > 0
+            && track.timeline_updated_unix_ms > 0)
+            .then_some(now_ms - position_ms);
 
-        if !self.should_update(&snapshot, now) {
+        if !self.should_update(&snapshot, now_instant, current_start_unix_ms) {
             return;
         }
         if !self.ensure_connected() {
             return;
         }
 
-        let position_ms = track.effective_position_ms(now_ms);
         let progress = format_duration(position_ms);
         let duration = format_duration(track.duration_ms);
         let state = match track.state {
@@ -137,15 +159,19 @@ impl DiscordPresence {
             .details(truncate(&track.title, 128))
             .state(truncate(&state, 128));
 
-        if config.show_listen_button {
-            let tidal_url = format!(
-                "https://tidal.com/search?q={}",
-                percent_encode(&format!("{} {}", track.title, track.artist))
-            );
+        if config.show_listen_button
+            && let Some(tidal_url) = build_tidal_search_url(&track.title, &track.artist)
+        {
             activity = activity.buttons(vec![Button::new("Listen on TIDAL", tidal_url)]);
         }
 
-        if track.state == PlaybackState::Playing && track.duration_ms > 0 {
+        if let Some(start) = current_start_unix_ms {
+            activity = activity.timestamps(
+                Timestamps::new()
+                    .start(start)
+                    .end(start + track.duration_ms),
+            );
+        } else if track.state == PlaybackState::Playing && track.duration_ms > 0 {
             let start = now_ms - position_ms;
             activity = activity.timestamps(
                 Timestamps::new()
@@ -154,7 +180,11 @@ impl DiscordPresence {
             );
         }
 
-        if let Some(url) = track.artwork_url.as_deref() {
+        if let Some(url) = track
+            .artwork_url
+            .as_deref()
+            .filter(|url| is_valid_artwork_url(url))
+        {
             let label = if track.album.trim().is_empty() {
                 track.title.as_str()
             } else {
@@ -170,17 +200,25 @@ impl DiscordPresence {
         if let Err(error) = self.client.set_activity(activity) {
             eprintln!("Discord update failed: {error}");
             self.connected = false;
+            self.last_snapshot = None;
+            self.last_update = None;
+            self.last_start_unix_ms = None;
+            let _ = self.client.close();
             return;
         }
         self.last_snapshot = Some(snapshot);
-        self.last_update = now;
+        self.last_update = Some(now_instant);
+        self.last_start_unix_ms = current_start_unix_ms;
     }
 
     pub(crate) fn clear(&mut self) {
         if self.connected && self.last_snapshot.is_some() && self.client.clear_activity().is_err() {
             self.connected = false;
+            let _ = self.client.close();
         }
         self.last_snapshot = None;
+        self.last_update = None;
+        self.last_start_unix_ms = None;
     }
 
     fn ensure_connected(&mut self) -> bool {
@@ -223,16 +261,51 @@ fn truncate(value: &str, max_chars: usize) -> String {
     }
 }
 
-fn percent_encode(value: &str) -> String {
+const fn is_unreserved_uri_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+}
+
+fn push_percent_encoded_bytes(output: &mut String, bytes: &[u8]) {
     use std::fmt::Write;
-    let mut output = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+    for &byte in bytes {
+        if is_unreserved_uri_byte(byte) {
             output.push(byte as char);
         } else {
             let _ = write!(output, "%{byte:02X}");
         }
     }
+}
+
+fn build_tidal_search_url(title: &str, artist: &str) -> Option<String> {
+    const PREFIX: &str = "https://tidal.com/search?q=";
+    let raw = format!("{title} {artist}");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut url = String::with_capacity(MAX_BUTTON_URL_LEN.min(PREFIX.len() + trimmed.len() * 3));
+    url.push_str(PREFIX);
+    let mut utf8_buf = [0u8; 4];
+    for ch in trimmed.chars() {
+        let bytes = ch.encode_utf8(&mut utf8_buf).as_bytes();
+        let encoded_len: usize = bytes
+            .iter()
+            .map(|&byte| if is_unreserved_uri_byte(byte) { 1 } else { 3 })
+            .sum();
+        if url.len() + encoded_len > MAX_BUTTON_URL_LEN {
+            break;
+        }
+        push_percent_encoded_bytes(&mut url, bytes);
+    }
+
+    (url.len() > PREFIX.len() && url.len() <= MAX_BUTTON_URL_LEN).then_some(url)
+}
+
+#[cfg(test)]
+fn percent_encode(value: &str) -> String {
+    let mut output = String::with_capacity(value.len());
+    push_percent_encoded_bytes(&mut output, value.as_bytes());
     output
 }
 
@@ -268,24 +341,27 @@ mod tests {
         };
         let config = AppConfig::default();
 
-        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let t0 = Instant::now();
         let snap0 = PresenceSnapshot::from_track(&track, 1_000_000, &config);
-        assert!(presence.should_update(&snap0, t0));
+        let start0 = Some(1_000_000 - track.effective_position_ms(1_000_000));
+        assert!(presence.should_update(&snap0, t0, start0));
 
         // Simulate having published snap0
-        presence.set_last_snapshot_for_test(snap0, t0);
+        presence.set_last_snapshot_for_test(snap0, t0, start0);
 
         // 2 seconds later: position advances, time advances by 2s
         let t1 = t0 + Duration::from_secs(2);
         let snap1 = PresenceSnapshot::from_track(&track, 1_002_000, &config);
+        let start1 = Some(1_002_000 - track.effective_position_ms(1_002_000));
 
         // Must NOT trigger an update (0% IPC spam!)
-        assert!(!presence.should_update(&snap1, t1));
+        assert!(!presence.should_update(&snap1, t1, start1));
 
         // 16 seconds later: resync heartbeat triggers
         let t2 = t0 + Duration::from_secs(16);
         let snap2 = PresenceSnapshot::from_track(&track, 1_016_000, &config);
-        assert!(presence.should_update(&snap2, t2));
+        let start2 = Some(1_016_000 - track.effective_position_ms(1_016_000));
+        assert!(presence.should_update(&snap2, t2, start2));
     }
 
     #[test]
@@ -303,31 +379,32 @@ mod tests {
         };
         let config = AppConfig::default();
 
-        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let t0 = Instant::now();
         let snap0 = PresenceSnapshot::from_track(&track, 1_000_000, &config);
-        presence.set_last_snapshot_for_test(snap0, t0);
+        let start0 = Some(990_000);
+        presence.set_last_snapshot_for_test(snap0, t0, start0);
 
         // Cover art arrives
         track.artwork_url = Some("https://example.com/cover.jpg".into());
         let snap_art = PresenceSnapshot::from_track(&track, 1_001_000, &config);
-        assert!(presence.should_update(&snap_art, t0 + Duration::from_secs(1)));
-        presence.set_last_snapshot_for_test(snap_art, t0 + Duration::from_secs(1));
+        assert!(presence.should_update(&snap_art, t0 + Duration::from_secs(1), start0));
+        presence.set_last_snapshot_for_test(snap_art, t0 + Duration::from_secs(1), start0);
 
         // Track is paused at second 12
         track.state = PlaybackState::Paused;
         track.position_ms = 12_000;
         let snap_paused = PresenceSnapshot::from_track(&track, 1_002_000, &config);
-        assert!(presence.should_update(&snap_paused, t0 + Duration::from_secs(2)));
-        presence.set_last_snapshot_for_test(snap_paused, t0 + Duration::from_secs(2));
+        assert!(presence.should_update(&snap_paused, t0 + Duration::from_secs(2), None));
+        presence.set_last_snapshot_for_test(snap_paused, t0 + Duration::from_secs(2), None);
 
         // Remains paused at same second: should NOT update
         let snap_paused_still = PresenceSnapshot::from_track(&track, 1_004_000, &config);
-        assert!(!presence.should_update(&snap_paused_still, t0 + Duration::from_secs(4)));
+        assert!(!presence.should_update(&snap_paused_still, t0 + Duration::from_secs(4), None));
 
         // User scrubs while paused to second 45: should update
         track.position_ms = 45_000;
         let snap_paused_scrub = PresenceSnapshot::from_track(&track, 1_005_000, &config);
-        assert!(presence.should_update(&snap_paused_scrub, t0 + Duration::from_secs(5)));
+        assert!(presence.should_update(&snap_paused_scrub, t0 + Duration::from_secs(5), None));
     }
 
     #[test]
@@ -352,9 +429,9 @@ mod tests {
             artwork_url: None,
         };
         let config = AppConfig::default();
-        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let t0 = Instant::now();
         let snap0 = PresenceSnapshot::from_track(&track, 1_000_000, &config);
-        presence.set_last_snapshot_for_test(snap0, t0);
+        presence.set_last_snapshot_for_test(snap0, t0, Some(990_000));
         presence.clear();
         assert!(presence.last_snapshot.is_none());
     }
@@ -373,9 +450,10 @@ mod tests {
             artwork_url: None,
         };
         let config = AppConfig::default();
-        let t0 = UNIX_EPOCH + Duration::from_secs(1_000);
+        let t0 = Instant::now();
         let snap0 = PresenceSnapshot::from_track(&track, 1_000_000, &config);
-        presence.set_last_snapshot_for_test(snap0, t0);
+        presence.set_last_snapshot_for_test(snap0, t0, Some(990_000));
+        presence.connected = false;
         assert!(presence.last_snapshot.is_some());
         assert!(!presence.connected);
 
@@ -398,7 +476,8 @@ mod tests {
         };
         let mut config = AppConfig::default();
         let snap = PresenceSnapshot::from_track(&track, 1_000_000, &config);
-        presence.set_last_snapshot_for_test(snap, UNIX_EPOCH);
+        presence.set_last_snapshot_for_test(snap, Instant::now(), None);
+        presence.connected = false;
 
         config.pause_behavior = PauseBehavior::ClearOnPause;
         presence.publish(&track, &config);
@@ -459,5 +538,65 @@ mod tests {
     fn is_connected_reflects_state() {
         let presence = DiscordPresence::new("test_app_id".into());
         assert!(!presence.is_connected());
+    }
+
+    #[test]
+    fn seek_while_playing_triggers_immediate_update() {
+        let mut presence = DiscordPresence::new("test_app_id".into());
+        let mut track = Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            state: PlaybackState::Playing,
+            position_ms: 10_000,
+            duration_ms: 240_000,
+            timeline_updated_unix_ms: 1_000_000,
+            artwork_url: None,
+        };
+        let config = AppConfig::default();
+
+        let t0 = Instant::now();
+        let snap0 = PresenceSnapshot::from_track(&track, 1_000_000, &config);
+        let start0 = Some(990_000);
+        presence.set_last_snapshot_for_test(snap0, t0, start0);
+
+        // User seeks forward by 60 seconds only 2 seconds later while still Playing
+        track.position_ms = 70_000;
+        track.timeline_updated_unix_ms = 1_002_000;
+        let snap_seek = PresenceSnapshot::from_track(&track, 1_002_000, &config);
+        let start_seek = Some(1_002_000 - track.effective_position_ms(1_002_000));
+        assert!(presence.should_update(&snap_seek, t0 + Duration::from_secs(2), start_seek));
+    }
+
+    #[test]
+    fn disconnected_presence_triggers_immediate_retry() {
+        let mut presence = DiscordPresence::new("test_app_id".into());
+        let track = Track {
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            state: PlaybackState::Paused,
+            position_ms: 10_000,
+            duration_ms: 200_000,
+            timeline_updated_unix_ms: 1_000_000,
+            artwork_url: None,
+        };
+        let config = AppConfig::default();
+        let t0 = Instant::now();
+        let snap = PresenceSnapshot::from_track(&track, 1_000_000, &config);
+        presence.set_last_snapshot_for_test(snap.clone(), t0, None);
+        presence.connected = false;
+
+        assert!(presence.should_update(&snap, t0 + Duration::from_secs(2), None));
+    }
+
+    #[test]
+    fn long_utf8_track_title_keeps_button_url_within_discord_limit() {
+        let long_cjk = "日本語タイトル🎵".repeat(40);
+        let url = build_tidal_search_url(&long_cjk, "Artist")
+            .expect("non-empty title must produce search url");
+        assert!(url.starts_with("https://tidal.com/search?q="));
+        assert!(url.len() <= MAX_BUTTON_URL_LEN);
+        assert!(build_tidal_search_url("   ", "").is_none());
     }
 }

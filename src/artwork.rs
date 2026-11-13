@@ -1,8 +1,9 @@
 use std::{
+    io::Read,
     num::NonZeroUsize,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{SyncSender, sync_channel},
     },
     thread::{Builder, JoinHandle},
@@ -11,8 +12,8 @@ use std::{
 
 use anyhow::Result;
 use lru::LruCache;
-use reqwest::blocking::Client;
-use serde::Deserialize;
+use reqwest::blocking::{Client, Response};
+use serde::{Deserialize, de::DeserializeOwned};
 
 use crate::{
     config::{ArtworkProvider, is_valid_country_code},
@@ -21,6 +22,8 @@ use crate::{
 
 const CACHE_CAPACITY: usize = 500;
 const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_HTTP_BODY_BYTES: u64 = 1_048_576;
+const MAX_DISCORD_IMAGE_URL_LEN: usize = 256;
 const TIDAL_WEB_TOKEN: &str = "CzET4vdadNUFQ5JU";
 
 pub(crate) fn system_country_code() -> &'static str {
@@ -60,7 +63,9 @@ pub(crate) struct ArtworkResult {
 }
 
 pub(crate) struct ArtworkWorker {
-    request_tx: Option<SyncSender<ArtworkRequest>>,
+    request_tx: Option<SyncSender<(u64, ArtworkRequest)>>,
+    latest_request_id: Arc<AtomicU64>,
+    next_request_id: AtomicU64,
     worker_handle: Option<JoinHandle<()>>,
 }
 
@@ -72,12 +77,15 @@ impl ArtworkWorker {
         let resolver = ArtworkResolver::new()?;
         Self::spawn_inner(
             running,
-            move |track, req, flag| {
-                resolver.lookup_with_config(
+            move |track, req, active, req_id, latest_id| {
+                resolver.lookup_with_config_cancellable(
                     track,
                     req.country_code.as_deref(),
                     &req.providers,
-                    flag,
+                    &|| {
+                        !active.load(Ordering::Relaxed)
+                            || latest_id.load(Ordering::Relaxed) != req_id
+                    },
                 )
             },
             on_resolved,
@@ -96,28 +104,41 @@ impl ArtworkWorker {
             + Send
             + 'static,
     {
-        Self::spawn_inner(running, lookup_fn, on_resolved)
+        Self::spawn_inner(
+            running,
+            move |track, req, active, _req_id, _latest_id| lookup_fn(track, req, active),
+            on_resolved,
+        )
     }
 
     fn spawn_inner<F, L>(running: Arc<AtomicBool>, lookup_fn: L, on_resolved: F) -> Result<Self>
     where
         F: Fn(ArtworkResult) + Send + Sync + 'static,
-        L: Fn(&Track, &ArtworkRequest, &AtomicBool) -> (Option<String>, Option<ArtworkProvider>)
+        L: Fn(
+                &Track,
+                &ArtworkRequest,
+                &AtomicBool,
+                u64,
+                &AtomicU64,
+            ) -> (Option<String>, Option<ArtworkProvider>)
             + Send
             + 'static,
     {
-        let (request_tx, request_rx) = sync_channel::<ArtworkRequest>(32);
+        let (request_tx, request_rx) = sync_channel::<(u64, ArtworkRequest)>(32);
+        let latest_request_id = Arc::new(AtomicU64::new(0));
+        let worker_latest_id = Arc::clone(&latest_request_id);
         let callback = Arc::new(on_resolved);
 
         let handle = Builder::new()
             .name("tidal-artwork-resolver".into())
             .spawn(move || {
-                while let Ok(mut request) = request_rx.recv() {
+                while let Ok((mut req_id, mut request)) = request_rx.recv() {
                     if !running.load(Ordering::Relaxed) {
                         break;
                     }
-                    while let Ok(newer) = request_rx.try_recv() {
-                        request = newer;
+                    while let Ok((newer_id, newer_req)) = request_rx.try_recv() {
+                        req_id = newer_id;
+                        request = newer_req;
                     }
                     if !running.load(Ordering::Relaxed) {
                         break;
@@ -132,8 +153,10 @@ impl ArtworkWorker {
                         timeline_updated_unix_ms: 0,
                         artwork_url: None,
                     };
-                    let (url, provider) = lookup_fn(&dummy_track, &request, &running);
-                    if running.load(Ordering::Relaxed) {
+                    let (url, provider) =
+                        lookup_fn(&dummy_track, &request, &running, req_id, &worker_latest_id);
+                    let superseded = worker_latest_id.load(Ordering::Relaxed) != req_id;
+                    if running.load(Ordering::Relaxed) && (url.is_some() || !superseded) {
                         callback(ArtworkResult {
                             key: request.key,
                             url,
@@ -146,13 +169,17 @@ impl ArtworkWorker {
 
         Ok(Self {
             request_tx: Some(request_tx),
+            latest_request_id,
+            next_request_id: AtomicU64::new(0),
             worker_handle: Some(handle),
         })
     }
 
     pub(crate) fn request(&self, request: ArtworkRequest) -> bool {
         if let Some(tx) = &self.request_tx {
-            tx.try_send(request).is_ok()
+            let req_id = self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1;
+            self.latest_request_id.store(req_id, Ordering::Relaxed);
+            tx.try_send((req_id, request)).is_ok()
         } else {
             false
         }
@@ -329,12 +356,22 @@ pub(crate) struct ArtworkResolver {
     client: Client,
 }
 
+pub(crate) fn is_valid_artwork_url(url: &str) -> bool {
+    url.starts_with("https://") && url.len() <= MAX_DISCORD_IMAGE_URL_LEN
+}
+
+fn read_json_capped<T: DeserializeOwned>(response: Response) -> Result<T> {
+    let reader = response.take(MAX_HTTP_BODY_BYTES);
+    Ok(serde_json::from_reader(reader)?)
+}
+
 impl ArtworkResolver {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
             client: Client::builder()
                 .user_agent(concat!("tidal-discord-rpc/", env!("CARGO_PKG_VERSION")))
-                .timeout(Duration::from_secs(5))
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(4))
                 .build()?,
         })
     }
@@ -344,6 +381,7 @@ impl ArtworkResolver {
         self.lookup_cancellable(track, &AtomicBool::new(true))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn lookup_cancellable(&self, track: &Track, running: &AtomicBool) -> Option<String> {
         const DEFAULT_PROVIDERS: [ArtworkProvider; 3] = [
             ArtworkProvider::Tidal,
@@ -354,6 +392,7 @@ impl ArtworkResolver {
             .0
     }
 
+    #[allow(dead_code)]
     pub(crate) fn lookup_with_config(
         &self,
         track: &Track,
@@ -361,7 +400,19 @@ impl ArtworkResolver {
         providers: &[ArtworkProvider],
         running: &AtomicBool,
     ) -> (Option<String>, Option<ArtworkProvider>) {
-        if !running.load(Ordering::Relaxed) || providers.is_empty() {
+        self.lookup_with_config_cancellable(track, country_override, providers, &|| {
+            !running.load(Ordering::Relaxed)
+        })
+    }
+
+    pub(crate) fn lookup_with_config_cancellable(
+        &self,
+        track: &Track,
+        country_override: Option<&str>,
+        providers: &[ArtworkProvider],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> (Option<String>, Option<ArtworkProvider>) {
+        if is_cancelled() || providers.is_empty() {
             return (None, None);
         }
 
@@ -392,7 +443,7 @@ impl ArtworkResolver {
             match provider {
                 ArtworkProvider::Tidal => {
                     for term in &terms {
-                        if !running.load(Ordering::Relaxed) {
+                        if is_cancelled() {
                             return (None, None);
                         }
                         match self.search_tidal(term, track, country) {
@@ -404,7 +455,7 @@ impl ArtworkResolver {
                 }
                 ArtworkProvider::Deezer => {
                     for term in &terms {
-                        if !running.load(Ordering::Relaxed) {
+                        if is_cancelled() {
                             return (None, None);
                         }
                         match self.search_deezer(term, track) {
@@ -416,7 +467,7 @@ impl ArtworkResolver {
                 }
                 ArtworkProvider::Itunes => {
                     for term in &terms {
-                        if !running.load(Ordering::Relaxed) {
+                        if is_cancelled() {
                             return (None, None);
                         }
                         match self.search_itunes(term, track, country) {
@@ -438,7 +489,7 @@ impl ArtworkResolver {
         track: &Track,
         country_code: &str,
     ) -> Result<Option<String>> {
-        let response = self
+        let http_resp = self
             .client
             .get("https://api.tidal.com/v1/search")
             .header("x-tidal-token", TIDAL_WEB_TOKEN)
@@ -448,8 +499,8 @@ impl ArtworkResolver {
                 ("countryCode", country_code),
             ])
             .send()?
-            .error_for_status()?
-            .json::<TidalResponse>()?;
+            .error_for_status()?;
+        let response: TidalResponse = read_json_capped(http_resp)?;
 
         let Some(tracks) = response.tracks else {
             return Ok(None);
@@ -470,30 +521,32 @@ impl ArtworkResolver {
                 let cover = candidate
                     .album
                     .and_then(|a| a.cover)
-                    .filter(|c| !c.trim().is_empty());
-                cover.map(|c| (score, c))
+                    .filter(|c| !c.trim().is_empty())
+                    .map(|c| {
+                        format!(
+                            "https://resources.tidal.com/images/{}/640x640.jpg",
+                            c.replace('-', "/")
+                        )
+                    })
+                    .filter(|url| is_valid_artwork_url(url));
+                cover.map(|url| (score, url))
             })
             .enumerate()
-            .map(|(idx, (score, cover))| (idx, score, cover))
+            .map(|(idx, (score, url))| (idx, score, url))
             .filter(|(_, score, _)| *score >= 8)
             .max_by_key(|(idx, score, _)| (*score, std::cmp::Reverse(*idx)));
 
-        Ok(best.map(|(_, _, cover)| {
-            format!(
-                "https://resources.tidal.com/images/{}/640x640.jpg",
-                cover.replace('-', "/")
-            )
-        }))
+        Ok(best.map(|(_, _, url)| url))
     }
 
     fn search_deezer(&self, term: &str, track: &Track) -> Result<Option<String>> {
-        let response = self
+        let http_resp = self
             .client
             .get("https://api.deezer.com/search")
             .query(&[("q", term), ("limit", "10")])
             .send()?
-            .error_for_status()?
-            .json::<DeezerResponse>()?;
+            .error_for_status()?;
+        let response: DeezerResponse = read_json_capped(http_resp)?;
 
         let best = response
             .data
@@ -502,11 +555,14 @@ impl ArtworkResolver {
                 let cand_artist = candidate.artist.as_ref().map_or("", |a| a.name.as_str());
                 let cand_album = candidate.album.as_ref().map_or("", |a| a.title.as_str());
                 let score = score_candidate(track, &candidate.title, cand_artist, cand_album);
-                let cover = candidate.album.and_then(|a| {
-                    a.cover_xl
-                        .filter(|c| !c.trim().is_empty())
-                        .or_else(|| a.cover_big.filter(|c| !c.trim().is_empty()))
-                });
+                let cover = candidate
+                    .album
+                    .and_then(|a| {
+                        a.cover_xl
+                            .filter(|c| !c.trim().is_empty())
+                            .or_else(|| a.cover_big.filter(|c| !c.trim().is_empty()))
+                    })
+                    .filter(|url| is_valid_artwork_url(url));
                 cover.map(|url| (score, url))
             })
             .enumerate()
@@ -523,7 +579,7 @@ impl ArtworkResolver {
         track: &Track,
         country_code: &str,
     ) -> Result<Option<String>> {
-        let response = self
+        let http_resp = self
             .client
             .get("https://itunes.apple.com/search")
             .query(&[
@@ -533,15 +589,19 @@ impl ArtworkResolver {
                 ("country", country_code),
             ])
             .send()?
-            .error_for_status()?
-            .json::<SearchResponse>()?;
+            .error_for_status()?;
+        let response: SearchResponse = read_json_capped(http_resp)?;
 
         let best = response
             .results
             .into_iter()
             .filter_map(|candidate| {
                 let score = match_score(track, &candidate);
-                let cover = candidate.artwork_url100.filter(|c| !c.trim().is_empty());
+                let cover = candidate
+                    .artwork_url100
+                    .filter(|c| !c.trim().is_empty())
+                    .map(|url| high_resolution(&url))
+                    .filter(|url| is_valid_artwork_url(url));
                 cover.map(|url| (score, url))
             })
             .enumerate()
@@ -549,7 +609,7 @@ impl ArtworkResolver {
             .filter(|(_, score, _)| *score >= 8)
             .max_by_key(|(idx, score, _)| (*score, std::cmp::Reverse(*idx)));
 
-        Ok(best.map(|(_, _, url)| high_resolution(&url)))
+        Ok(best.map(|(_, _, url)| url))
     }
 }
 
@@ -569,20 +629,49 @@ pub(crate) fn clean_title(title: &str) -> String {
             break;
         }
     }
-    if let Some((base, _)) = clean.split_once(" - ") {
+    if let Some((base, _)) = clean.split_once(" - ")
+        && !base.trim().is_empty()
+    {
         clean = base.to_string();
     }
-    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !collapsed.is_empty() {
+        return collapsed;
+    }
+
+    let stripped_brackets: String = title
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '(' | ')' | '[' | ']') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let fallback = stripped_brackets
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if fallback.is_empty() {
+        title.trim().to_string()
+    } else {
+        fallback
+    }
 }
 
 pub(crate) fn primary_artist(artist: &str) -> String {
-    let separators = [
-        ",", "&", " feat. ", " feat ", " ft. ", " ft ", "/", " x ", " + ", " with ",
+    const SEPARATORS: [&str; 10] = [
+        ",", " & ", "&", " feat. ", " feat ", " ft. ", " ft ", " / ", " + ", " with ",
     ];
-    let mut first = artist;
-    for sep in separators {
-        if let Some((head, _)) = first.split_once(sep) {
-            first = head.trim();
+    let mut first = artist.trim();
+    for sep in SEPARATORS {
+        let lower = first.to_ascii_lowercase();
+        if let Some(idx) = lower.find(sep) {
+            let candidate = first[..idx].trim();
+            if !candidate.is_empty() {
+                first = candidate;
+            }
         }
     }
     first.to_string()
@@ -674,10 +763,7 @@ fn album_compatible(track_album: &str, candidate_album: &str) -> bool {
         .split(&['(', '[', '-'][..])
         .next()
         .unwrap_or(track_album);
-    if normalize(base_track) == norm_cand {
-        return true;
-    }
-    false
+    normalize(base_track) == norm_cand
 }
 
 pub(crate) fn score_candidate(
@@ -1203,5 +1289,17 @@ mod tests {
             score < 8,
             "Score was {score}, expected < 8 to avoid false match"
         );
+    }
+
+    #[test]
+    fn clean_title_preserves_bracket_only_titles() {
+        assert_eq!(clean_title("[sic]"), "sic");
+        assert_eq!(clean_title("(Intro)"), "Intro");
+    }
+
+    #[test]
+    fn primary_artist_preserves_band_names_with_slash() {
+        assert_eq!(primary_artist("AC/DC"), "AC/DC");
+        assert_eq!(primary_artist("Artist A / Artist B"), "Artist A");
     }
 }
