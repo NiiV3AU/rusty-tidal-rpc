@@ -1,1 +1,30 @@
 1 ICON "app-icon.ico"
+
+1 VERSIONINFO
+FILEVERSION 3,0,0,0
+PRODUCTVERSION 3,0,0,0
+FILEFLAGSMASK 0x3FL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "NiiV3AU"
+            VALUE "FileDescription", "Accurate TIDAL playback status for Discord Rich Presence"
+            VALUE "FileVersion", "3.0.0.0"
+            VALUE "InternalName", "tidal-rpc-rust"
+            VALUE "LegalCopyright", "Copyright (c) 2019 Stavros Avramidis, 2026 Kaiddd, 2026 NiiV3AU"
+            VALUE "OriginalFilename", "tidal-rpc-rust.exe"
+            VALUE "ProductName", "TIDAL RPC (Rust)"
+            VALUE "ProductVersion", "3.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

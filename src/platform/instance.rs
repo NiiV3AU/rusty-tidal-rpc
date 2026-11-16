@@ -1,8 +1,6 @@
 use windows::{
     Win32::{
-        Foundation::{
-            CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
-        },
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
         System::Threading::CreateMutexW,
     },
     core::PCWSTR,
@@ -14,13 +12,10 @@ pub(crate) struct SingleInstanceGuard {
 }
 
 impl SingleInstanceGuard {
-    #[allow(clippy::match_same_arms)]
     pub(crate) fn acquire(name: PCWSTR) -> Option<Self> {
         // SAFETY: Calling CreateMutexW with None attributes and a valid PCWSTR wide-string literal.
-        let handle = match unsafe { CreateMutexW(None, true, name) } {
-            Ok(handle) => handle,
-            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return None,
-            Err(_) => return None,
+        let Ok(handle) = (unsafe { CreateMutexW(None, true, name) }) else {
+            return None;
         };
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
             unsafe {
@@ -50,7 +45,7 @@ mod tests {
 
     #[test]
     fn single_instance_guard_prevents_duplicate_acquisition() {
-        let name = w!("Local\\tidal-discord-rpc-test-instance-lock");
+        let name = w!("Local\\tidal-rpc-rust-test-instance-lock");
         let first = SingleInstanceGuard::acquire(name);
         assert!(first.is_some(), "First acquisition must succeed");
 

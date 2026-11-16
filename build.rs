@@ -1,5 +1,6 @@
 use std::{
     env,
+    error::Error,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -37,17 +38,17 @@ fn find_rc_exe() -> Option<PathBuf> {
     None
 }
 
-fn main() {
+fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=assets/app-icon.rc");
     println!("cargo:rerun-if-changed=assets/app-icon.ico");
 
     if env::var("CARGO_CFG_TARGET_OS").unwrap_or_default() != "windows" {
-        return;
+        return Ok(());
     }
 
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?);
     let rc_file = manifest_dir.join("assets").join("app-icon.rc");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let res_file = out_dir.join("app-icon.res");
 
     if let Some(rc_exe) = find_rc_exe() {
@@ -56,20 +57,27 @@ fn main() {
             .arg(&res_file)
             .arg(&rc_file)
             .current_dir(manifest_dir.join("assets"))
-            .status();
+            .status()?;
 
-        if let Ok(status) = status
-            && status.success()
-            && res_file.is_file()
-        {
+        if status.success() && res_file.is_file() {
             println!("cargo:rustc-link-arg={}", res_file.display());
-            return;
+            return Ok(());
         }
+        return Err(format!("rc.exe failed with exit status {status}").into());
     }
 
-    // Fallback if pre-compiled .res file exists
     let precompiled_res = manifest_dir.join("assets").join("app-icon.res");
     if precompiled_res.is_file() {
         println!("cargo:rustc-link-arg={}", precompiled_res.display());
+        return Ok(());
     }
+
+    if env::var("PROFILE").as_deref() == Ok("release") {
+        return Err("Windows resource compiler rc.exe (and precompiled assets/app-icon.res) not found for release build".into());
+    }
+
+    println!(
+        "cargo:warning=rc.exe not found; debug binary built without embedded icon/version resource"
+    );
+    Ok(())
 }

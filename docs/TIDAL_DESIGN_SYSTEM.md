@@ -5,7 +5,7 @@
 
 ## 1. Das echte TIDAL-Frontend vs. Developer-Portal
 
-Die Developer-Dokumentation nutzte lediglich generische Block-UI-Elemente. Durch die Analyse der lokalen Desktop-Installation (`C:\Users\niv\AppData\Local\TIDAL\app-2.47.0`) und das Live-Debugging von `desktop.tidal.com` konnten die tatsächlichen Frontend-Styles und Material-Prinzipien der TIDAL-App ausgelesen werden:
+Die Developer-Dokumentation nutzte lediglich generische Block-UI-Elemente. Durch die Analyse der lokalen Desktop-Installation (`%LOCALAPPDATA%\TIDAL\app-<version>`) und das Live-Debugging von `desktop.tidal.com` konnten die tatsächlichen Frontend-Styles und Material-Prinzipien der TIDAL-App ausgelesen werden:
 
 1. **Frosted Translucent Layers statt harter Graustufen:**
    TIDAL arbeitet primär mit dynamischer Transparenz auf weißer Basis über Tiefschwarz:

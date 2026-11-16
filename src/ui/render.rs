@@ -1,0 +1,1390 @@
+use std::{borrow::Cow, time::Instant};
+
+use anyhow::{Context, Result};
+use windows::{
+    Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Direct2D::{
+                Common::{D2D_RECT_F, D2D_SIZE_U},
+                D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+                D2D1_RENDER_TARGET_PROPERTIES, ID2D1HwndRenderTarget, ID2D1PathGeometry,
+                ID2D1SolidColorBrush,
+            },
+            DirectWrite::IDWriteFactory,
+        },
+        UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{GetClientRect, KillTimer},
+        },
+    },
+    core::{PCWSTR, w},
+};
+use windows_numerics::Vector2;
+
+use crate::{
+    config::{self, AppConfig, PauseBehavior, StatusDisplayMode},
+    model::{ArtworkStatus, DiscordConnectionState, PlaybackState, UiStatusSnapshot, unix_now_ms},
+    platform::{diagnostics, region::system_country_code},
+    ui::{
+        layout::{
+            CARD_BOTTOM, CARD_CONTENT_LEFT, CARD_CONTENT_RIGHT, CARD_CONTENT_TOP, CARD_LEFT,
+            CARD_RADIUS, CARD_RIGHT, CARD_TOP, CONTROL_RIGHT, COUNTRY_INPUT_LEFT, CYCLE_BADGE_LEFT,
+            ControlId, DISCORD_APP_ID_INPUT_LEFT, DropdownKind, FOOTER_BOTTOM, FOOTER_TOP,
+            GENERAL_TITLE_TOP, HEADER_CONTROL_RADIUS, HEIGHT, PROGRESS_BAR_BOTTOM,
+            PROGRESS_BAR_TOP, PROVIDERS_ROW_START_Y, PROVIDERS_ROW_STRIDE, PROVIDERS_TITLE_TOP,
+            ROW_AUTOSTART_TOP, ROW_COUNTRY_INPUT_TOP, ROW_DIAGNOSTICS_TOP, ROW_DISCORD_APP_ID_TOP,
+            ROW_HEIGHT, ROW_LISTEN_BUTTON_TOP, ROW_PAUSE_BEHAVIOR_TOP, ROW_PRESENCE_TOP,
+            ROW_STATUS_DISPLAY_TOP, ROW_TIMESTAMPS_TOP, STATUS_CAPSULE_BOTTOM, STATUS_CAPSULE_LEFT,
+            STATUS_CAPSULE_RIGHT, STATUS_CAPSULE_TOP, TRACK_SUBTITLE_BOTTOM, TRACK_SUBTITLE_TOP,
+            TRACK_TITLE_BOTTOM, TRACK_TITLE_TOP, WIDTH, dropdown_menu_rect, dropdown_option_rect,
+            tooltip_for_control,
+        },
+        state::FlyoutState,
+        theme::{
+            RenderResources, TextFormats, draw_chevron, draw_focus_ring, draw_pill_toggle,
+            draw_rounded, draw_text_str, draw_text_wide, fill_circle, fill_diamond, fill_rounded,
+            measure_caret_x, rgba,
+        },
+        window::{D2DERR_RECREATE_TARGET_CODE, TIMER_ID_ANIM},
+    },
+};
+
+struct PaintCtx<'a> {
+    target: &'a ID2D1HwndRenderTarget,
+    resources: &'a RenderResources,
+    formats: &'a TextFormats,
+    dwrite: &'a IDWriteFactory,
+    hovered: Option<ControlId>,
+    focused: Option<ControlId>,
+    blink_visible: bool,
+}
+
+struct TextInputView<'a> {
+    row_top: f32,
+    input_left: f32,
+    label: PCWSTR,
+    text: &'a str,
+    placeholder: &'a str,
+    placeholder_muted: bool,
+    editing: bool,
+    is_valid: bool,
+    control: ControlId,
+}
+
+pub(crate) fn compute_progress_ratio(position_ms: i64, duration_ms: i64) -> Option<f32> {
+    if duration_ms <= 0 {
+        return None;
+    }
+    Some((position_ms.clamp(0, duration_ms) as f32) / (duration_ms as f32))
+}
+
+pub(crate) fn format_track_progress(position_ms: i64, duration_ms: i64) -> Option<String> {
+    if duration_ms <= 0 {
+        return None;
+    }
+    let pos_secs = position_ms.clamp(0, duration_ms) / 1_000;
+    let dur_secs = duration_ms / 1_000;
+    Some(format!(
+        "{:02}:{:02} / {:02}:{:02}",
+        pos_secs / 60,
+        pos_secs % 60,
+        dur_secs / 60,
+        dur_secs % 60
+    ))
+}
+
+fn format_status_capsule_tooltip(
+    snapshot: &UiStatusSnapshot,
+    last_error_notice: Option<&str>,
+) -> String {
+    let discord_reason = match snapshot.discord_state {
+        DiscordConnectionState::Connected => "Discord: Connected",
+        DiscordConnectionState::IdleCleared => "Discord: Cleared (idle)",
+        DiscordConnectionState::PausedCleared => "Discord: Cleared (paused)",
+        DiscordConnectionState::Disabled => "Discord: Disabled",
+        DiscordConnectionState::Disconnected => {
+            if snapshot.state.is_some() {
+                "Discord: Disconnected (retrying)"
+            } else {
+                "Discord: Disconnected"
+            }
+        }
+    };
+
+    let artwork_reason = match snapshot.artwork_status {
+        ArtworkStatus::Idle => Cow::Borrowed("Artwork: Idle"),
+        ArtworkStatus::Searching => Cow::Borrowed("Artwork: Searching..."),
+        ArtworkStatus::Resolved(provider) => {
+            Cow::Owned(format!("Artwork: {}", provider.short_badge()))
+        }
+        ArtworkStatus::NoProvidersEnabled => Cow::Borrowed("Artwork: All providers off"),
+        ArtworkStatus::NotFound => Cow::Borrowed("Artwork: Not found"),
+        ArtworkStatus::Error => Cow::Borrowed("Artwork: Lookup error"),
+    };
+
+    let mut details = format!("{discord_reason} • {artwork_reason}");
+    if let Some(err) = last_error_notice {
+        details.push('\n');
+        details.push_str(err);
+    } else if let Some(note) = snapshot.status_note.as_deref().filter(|s| !s.is_empty()) {
+        details.push('\n');
+        details.push_str(note);
+    }
+    details
+}
+
+pub(crate) fn resolve_footer_tooltip(
+    active_control: Option<ControlId>,
+    snapshot: &UiStatusSnapshot,
+    last_error_notice: Option<&str>,
+    last_error_control: Option<ControlId>,
+) -> (Cow<'static, str>, bool) {
+    if active_control == Some(ControlId::StatusCapsule) {
+        return (
+            Cow::Owned(format_status_capsule_tooltip(snapshot, last_error_notice)),
+            last_error_notice.is_some(),
+        );
+    }
+
+    if let Some(err) = last_error_notice
+        && (active_control.is_none() || active_control == last_error_control)
+    {
+        return (Cow::Owned(err.to_owned()), true);
+    }
+
+    (Cow::Borrowed(tooltip_for_control(active_control)), false)
+}
+
+const fn discord_capsule_style<'a>(
+    snapshot: &UiStatusSnapshot,
+    presence_enabled: bool,
+    resources: &'a RenderResources,
+) -> (&'a ID2D1SolidColorBrush, &'a ID2D1SolidColorBrush) {
+    match snapshot.discord_state {
+        DiscordConnectionState::Connected => {
+            (&resources.brush_turquoise, &resources.brush_text_white)
+        }
+        DiscordConnectionState::PausedCleared => {
+            (&resources.brush_amber, &resources.brush_text_muted)
+        }
+        DiscordConnectionState::IdleCleared => {
+            (&resources.brush_text_muted, &resources.brush_text_muted)
+        }
+        DiscordConnectionState::Disabled => {
+            (&resources.brush_text_muted, &resources.brush_text_dim)
+        }
+        DiscordConnectionState::Disconnected => {
+            if snapshot.state.is_some() && presence_enabled {
+                (&resources.brush_status_error, &resources.brush_text_muted)
+            } else {
+                (&resources.brush_status_error_dim, &resources.brush_text_dim)
+            }
+        }
+    }
+}
+
+fn draw_toggle_row(
+    ctx: &PaintCtx<'_>,
+    row_top: f32,
+    label: PCWSTR,
+    control: ControlId,
+    anim_t: f32,
+) {
+    draw_text_wide(
+        ctx.target,
+        label,
+        &ctx.formats.label,
+        D2D_RECT_F {
+            left: 16.0,
+            top: row_top,
+            right: 280.0,
+            bottom: row_top + ROW_HEIGHT,
+        },
+        &ctx.resources.brush_text_white,
+    );
+    let pill_rect = D2D_RECT_F {
+        left: 298.0,
+        top: row_top + 1.0,
+        right: CONTROL_RIGHT,
+        bottom: row_top + ROW_HEIGHT - 1.0,
+    };
+    draw_pill_toggle(
+        ctx.target,
+        ctx.resources,
+        pill_rect,
+        anim_t,
+        ctx.hovered == Some(control),
+    );
+    if ctx.focused == Some(control) {
+        draw_focus_ring(
+            ctx.target,
+            pill_rect,
+            (pill_rect.bottom - pill_rect.top) / 2.0,
+            &ctx.resources.brush_input_focus,
+        );
+    }
+}
+
+fn draw_dropdown_row(
+    ctx: &PaintCtx<'_>,
+    chevron: &ID2D1PathGeometry,
+    row_top: f32,
+    label: PCWSTR,
+    value: &str,
+    control: ControlId,
+    is_open: bool,
+) {
+    draw_text_wide(
+        ctx.target,
+        label,
+        &ctx.formats.label,
+        D2D_RECT_F {
+            left: 16.0,
+            top: row_top,
+            right: CYCLE_BADGE_LEFT - 6.0,
+            bottom: row_top + ROW_HEIGHT,
+        },
+        &ctx.resources.brush_text_white,
+    );
+    let badge_rect = D2D_RECT_F {
+        left: CYCLE_BADGE_LEFT,
+        top: row_top + 1.0,
+        right: CONTROL_RIGHT,
+        bottom: row_top + ROW_HEIGHT - 1.0,
+    };
+    let is_hovered = ctx.hovered == Some(control);
+    let badge_bg = if is_open || is_hovered {
+        &ctx.resources.brush_badge_hover
+    } else {
+        &ctx.resources.brush_badge_bg
+    };
+    let border_brush = if is_open {
+        &ctx.resources.brush_input_focus
+    } else {
+        &ctx.resources.brush_card_border
+    };
+    fill_rounded(ctx.target, badge_rect, 4.0, badge_bg);
+    draw_rounded(ctx.target, badge_rect, 4.0, border_brush, 1.0);
+    draw_text_str(
+        ctx.target,
+        value,
+        &ctx.formats.button,
+        D2D_RECT_F {
+            left: CYCLE_BADGE_LEFT + 6.0,
+            top: badge_rect.top,
+            right: CONTROL_RIGHT - 20.0,
+            bottom: badge_rect.bottom,
+        },
+        &ctx.resources.brush_text_white,
+    );
+    let chevron_brush = if is_open || is_hovered {
+        &ctx.resources.brush_text_white
+    } else {
+        &ctx.resources.brush_text_muted
+    };
+    draw_chevron(
+        chevron,
+        ctx.target,
+        323.0,
+        row_top + 12.0,
+        chevron_brush,
+        &ctx.resources.stroke_style,
+    );
+    if ctx.focused == Some(control) && !is_open {
+        draw_focus_ring(
+            ctx.target,
+            badge_rect,
+            4.0,
+            &ctx.resources.brush_input_focus,
+        );
+    }
+}
+
+fn draw_open_dropdown(
+    ctx: &PaintCtx<'_>,
+    kind: DropdownKind,
+    config: &AppConfig,
+    highlighted: usize,
+) {
+    let options: [(String, bool); 3] = match kind {
+        DropdownKind::PauseBehavior => {
+            let variants = PauseBehavior::variants(config.pause_behavior);
+            [
+                (variants[0].label(), config.pause_behavior == variants[0]),
+                (variants[1].label(), config.pause_behavior == variants[1]),
+                (variants[2].label(), config.pause_behavior == variants[2]),
+            ]
+        }
+        DropdownKind::StatusDisplay => [
+            (
+                StatusDisplayMode::ALL[0].label().to_owned(),
+                config.status_display == StatusDisplayMode::ALL[0],
+            ),
+            (
+                StatusDisplayMode::ALL[1].label().to_owned(),
+                config.status_display == StatusDisplayMode::ALL[1],
+            ),
+            (
+                StatusDisplayMode::ALL[2].label().to_owned(),
+                config.status_display == StatusDisplayMode::ALL[2],
+            ),
+        ],
+    };
+
+    let (left, top, right, bottom) = dropdown_menu_rect(kind, options.len());
+    let shadow_rect = D2D_RECT_F {
+        left: left - 1.0,
+        top: top + 2.0,
+        right: right + 1.0,
+        bottom: bottom + 4.0,
+    };
+    fill_rounded(
+        ctx.target,
+        shadow_rect,
+        6.0,
+        &ctx.resources.brush_dropdown_shadow,
+    );
+
+    let menu_rect = D2D_RECT_F {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    fill_rounded(ctx.target, menu_rect, 6.0, &ctx.resources.brush_dropdown_bg);
+    draw_rounded(
+        ctx.target,
+        menu_rect,
+        6.0,
+        &ctx.resources.brush_dropdown_border,
+        1.0,
+    );
+
+    for (idx, (label, is_selected)) in options.iter().enumerate() {
+        let (opt_l, opt_t, opt_r, opt_b) = dropdown_option_rect(kind, idx);
+        let is_hovered = ctx.hovered == Some(ControlId::DropdownOption(kind, idx));
+        let is_highlighted = is_hovered || idx == highlighted;
+        if is_highlighted {
+            fill_rounded(
+                ctx.target,
+                D2D_RECT_F {
+                    left: opt_l + 4.0,
+                    top: opt_t + 1.0,
+                    right: opt_r - 4.0,
+                    bottom: opt_b - 1.0,
+                },
+                4.0,
+                &ctx.resources.brush_badge_hover,
+            );
+        }
+        if *is_selected {
+            fill_circle(
+                ctx.target,
+                opt_l + 12.0,
+                f32::midpoint(opt_t, opt_b),
+                2.2,
+                &ctx.resources.brush_turquoise,
+            );
+        }
+        let text_brush = if *is_selected || is_highlighted {
+            &ctx.resources.brush_text_white
+        } else {
+            &ctx.resources.brush_text_muted
+        };
+        draw_text_str(
+            ctx.target,
+            label,
+            &ctx.formats.dropdown_item,
+            D2D_RECT_F {
+                left: opt_l + 20.0,
+                top: opt_t,
+                right: opt_r - 8.0,
+                bottom: opt_b,
+            },
+            text_brush,
+        );
+    }
+}
+
+fn draw_input_row(ctx: &PaintCtx<'_>, spec: &TextInputView<'_>) {
+    draw_text_wide(
+        ctx.target,
+        spec.label,
+        &ctx.formats.label,
+        D2D_RECT_F {
+            left: 16.0,
+            top: spec.row_top,
+            right: spec.input_left - 8.0,
+            bottom: spec.row_top + ROW_HEIGHT,
+        },
+        &ctx.resources.brush_text_white,
+    );
+
+    let input_rect = D2D_RECT_F {
+        left: spec.input_left,
+        top: spec.row_top + 1.0,
+        right: CONTROL_RIGHT,
+        bottom: spec.row_top + ROW_HEIGHT - 1.0,
+    };
+    fill_rounded(ctx.target, input_rect, 4.0, &ctx.resources.brush_input_bg);
+
+    let border_brush = if spec.editing {
+        if spec.text.is_empty() {
+            &ctx.resources.brush_input_focus
+        } else if spec.is_valid {
+            &ctx.resources.brush_turquoise
+        } else {
+            &ctx.resources.brush_amber
+        }
+    } else if spec.text.is_empty() {
+        &ctx.resources.brush_card_border
+    } else if spec.is_valid {
+        &ctx.resources.brush_turquoise
+    } else {
+        &ctx.resources.brush_red
+    };
+    draw_rounded(ctx.target, input_rect, 4.0, border_brush, 1.0);
+
+    if ctx.focused == Some(spec.control) && !spec.editing {
+        draw_focus_ring(
+            ctx.target,
+            input_rect,
+            4.0,
+            &ctx.resources.brush_input_focus,
+        );
+    }
+
+    if spec.editing {
+        if !spec.text.is_empty() {
+            draw_text_str(
+                ctx.target,
+                spec.text,
+                &ctx.formats.input,
+                input_rect,
+                &ctx.resources.brush_text_white,
+            );
+        }
+        if ctx.blink_visible {
+            let cursor_x = measure_caret_x(ctx.dwrite, &ctx.formats.input, spec.text, input_rect);
+            unsafe {
+                ctx.target.DrawLine(
+                    Vector2::new(cursor_x, spec.row_top + 6.0),
+                    Vector2::new(cursor_x, spec.row_top + 18.0),
+                    &ctx.resources.brush_turquoise,
+                    1.5,
+                    Some(&ctx.resources.stroke_style),
+                );
+            }
+        }
+    } else if spec.text.is_empty() {
+        let placeholder_brush = if spec.placeholder_muted {
+            &ctx.resources.brush_text_muted
+        } else {
+            &ctx.resources.brush_text_dim
+        };
+        draw_text_str(
+            ctx.target,
+            spec.placeholder,
+            &ctx.formats.input,
+            input_rect,
+            placeholder_brush,
+        );
+    } else {
+        draw_text_str(
+            ctx.target,
+            spec.text,
+            &ctx.formats.input,
+            input_rect,
+            &ctx.resources.brush_text_white,
+        );
+    }
+}
+
+impl FlyoutState {
+    pub(crate) fn ensure_render_resources(&mut self) -> Result<()> {
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &raw mut rect);
+        }
+        let pixel_size = D2D_SIZE_U {
+            width: (rect.right - rect.left).max(1) as u32,
+            height: (rect.bottom - rect.top).max(1) as u32,
+        };
+        let dpi_u32 = unsafe { GetDpiForWindow(self.hwnd) };
+        let dpi_f = if dpi_u32 == 0 { 96.0 } else { dpi_u32 as f32 };
+
+        if let Some(ref mut res) = self.render_resources {
+            if (res.dpi - dpi_f).abs() > f32::EPSILON {
+                unsafe {
+                    res.target.SetDpi(dpi_f, dpi_f);
+                }
+                res.dpi = dpi_f;
+            }
+            if res.pixel_size.width != pixel_size.width
+                || res.pixel_size.height != pixel_size.height
+            {
+                if unsafe { res.target.Resize(&pixel_size) }.is_ok() {
+                    res.pixel_size = pixel_size;
+                    return Ok(());
+                }
+                self.render_resources = None;
+            } else {
+                return Ok(());
+            }
+        }
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: self.hwnd,
+            pixelSize: pixel_size,
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+
+        let target = unsafe {
+            self.d2d_factory
+                .CreateHwndRenderTarget(&rt_props, &hwnd_props)
+        }
+        .context("failed to create D2D render target")?;
+
+        unsafe {
+            target.SetDpi(dpi_f, dpi_f);
+        }
+
+        let res = RenderResources::new(target, &self.d2d_factory, pixel_size, dpi_f)
+            .context("failed to create render resources")?;
+        self.render_resources = Some(res);
+        Ok(())
+    }
+
+    #[expect(clippy::too_many_lines, reason = "Direct2D immediate-mode paint pass")]
+    pub(crate) fn paint(&mut self) {
+        if let Err(err) = self.ensure_render_resources() {
+            diagnostics::log_error(
+                "ui",
+                &format!("Direct2D resource initialization failed: {err:#}"),
+            );
+            return;
+        }
+
+        let snapshot = self
+            .status_snapshot
+            .read()
+            .map_or_else(|_| UiStatusSnapshot::default(), |s| s.clone());
+
+        let Some(ref resources) = self.render_resources else {
+            return;
+        };
+        let target = &resources.target;
+
+        let animating = self.anims.update_all(Instant::now());
+        if !animating {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ID_ANIM);
+            }
+        }
+
+        let blink_visible = (self.cursor_blink_start.elapsed().as_millis() / 530).is_multiple_of(2);
+        let ctx = PaintCtx {
+            target,
+            resources,
+            formats: &self.formats,
+            dwrite: &self.dwrite_factory,
+            hovered: self.hovered_control,
+            focused: self.focused_control,
+            blink_visible,
+        };
+
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&rgba(12, 12, 14, 1.0)));
+        }
+
+        draw_rounded(
+            target,
+            D2D_RECT_F {
+                left: 0.5,
+                top: 0.5,
+                right: WIDTH - 0.5,
+                bottom: HEIGHT - 0.5,
+            },
+            8.0,
+            &resources.brush_card_border,
+            1.0,
+        );
+
+        let card_rect = D2D_RECT_F {
+            left: CARD_LEFT,
+            top: CARD_TOP,
+            right: CARD_RIGHT,
+            bottom: CARD_BOTTOM,
+        };
+        fill_rounded(target, card_rect, CARD_RADIUS, &resources.brush_card);
+        draw_rounded(
+            target,
+            card_rect,
+            CARD_RADIUS,
+            &resources.brush_card_border,
+            1.0,
+        );
+
+        let logo_rect = D2D_RECT_F {
+            left: CARD_CONTENT_LEFT,
+            top: CARD_CONTENT_TOP + 1.0,
+            right: CARD_CONTENT_LEFT + 18.0,
+            bottom: CARD_CONTENT_TOP + 19.0,
+        };
+        fill_rounded(
+            target,
+            logo_rect,
+            HEADER_CONTROL_RADIUS,
+            &resources.brush_logo_bg,
+        );
+        draw_rounded(
+            target,
+            logo_rect,
+            HEADER_CONTROL_RADIUS,
+            &resources.brush_card_border,
+            1.0,
+        );
+
+        let logo_cx = f32::midpoint(logo_rect.left, logo_rect.right);
+        let logo_cy = f32::midpoint(logo_rect.top, logo_rect.bottom);
+        fill_diamond(
+            &self.geometries.diamond,
+            target,
+            logo_cx - 2.5,
+            logo_cy - 2.5,
+            &resources.brush_text_white,
+        );
+        fill_diamond(
+            &self.geometries.diamond,
+            target,
+            logo_cx + 2.5,
+            logo_cy - 2.5,
+            &resources.brush_text_white,
+        );
+        fill_diamond(
+            &self.geometries.diamond,
+            target,
+            logo_cx - 2.5,
+            logo_cy + 2.5,
+            &resources.brush_text_white,
+        );
+        fill_diamond(
+            &self.geometries.diamond,
+            target,
+            logo_cx + 2.5,
+            logo_cy + 2.5,
+            &resources.brush_text_white,
+        );
+
+        draw_text_wide(
+            target,
+            w!("TIDAL RPC (Rust)"),
+            &self.formats.header,
+            D2D_RECT_F {
+                left: CARD_CONTENT_LEFT + 25.0,
+                top: CARD_CONTENT_TOP,
+                right: STATUS_CAPSULE_LEFT - 6.0,
+                bottom: STATUS_CAPSULE_BOTTOM,
+            },
+            &resources.brush_text_white,
+        );
+
+        let cap_rect = D2D_RECT_F {
+            left: STATUS_CAPSULE_LEFT,
+            top: STATUS_CAPSULE_TOP,
+            right: STATUS_CAPSULE_RIGHT,
+            bottom: STATUS_CAPSULE_BOTTOM,
+        };
+        let cap_bg = if self.hovered_control == Some(ControlId::StatusCapsule) {
+            &resources.brush_badge_hover
+        } else {
+            &resources.brush_badge_bg
+        };
+        fill_rounded(target, cap_rect, HEADER_CONTROL_RADIUS, cap_bg);
+        draw_rounded(
+            target,
+            cap_rect,
+            HEADER_CONTROL_RADIUS,
+            &resources.brush_card_border,
+            1.0,
+        );
+        if self.focused_control == Some(ControlId::StatusCapsule) {
+            draw_focus_ring(
+                target,
+                cap_rect,
+                HEADER_CONTROL_RADIUS,
+                &resources.brush_input_focus,
+            );
+        }
+
+        let cap_mid_x = f32::midpoint(STATUS_CAPSULE_LEFT, STATUS_CAPSULE_RIGHT);
+        let cap_mid_y = f32::midpoint(STATUS_CAPSULE_TOP, STATUS_CAPSULE_BOTTOM);
+        unsafe {
+            target.DrawLine(
+                Vector2::new(cap_mid_x, STATUS_CAPSULE_TOP + 4.0),
+                Vector2::new(cap_mid_x, STATUS_CAPSULE_BOTTOM - 4.0),
+                &resources.brush_card_border,
+                1.0,
+                None,
+            );
+        }
+
+        let (play_dot_brush, play_text, play_text_brush) = match snapshot.state {
+            Some(PlaybackState::Playing) => (
+                &resources.brush_turquoise,
+                w!("Playing"),
+                &resources.brush_text_white,
+            ),
+            Some(PlaybackState::Paused) => {
+                (&resources.brush_amber, w!("Paused"), &resources.brush_amber)
+            }
+            None => (
+                &resources.brush_text_dim,
+                w!("Idle"),
+                &resources.brush_text_dim,
+            ),
+        };
+        fill_circle(
+            target,
+            STATUS_CAPSULE_LEFT + 9.0,
+            cap_mid_y,
+            2.75,
+            play_dot_brush,
+        );
+        draw_text_wide(
+            target,
+            play_text,
+            &self.formats.capsule,
+            D2D_RECT_F {
+                left: STATUS_CAPSULE_LEFT + 15.0,
+                top: STATUS_CAPSULE_TOP,
+                right: cap_mid_x - 3.0,
+                bottom: STATUS_CAPSULE_BOTTOM,
+            },
+            play_text_brush,
+        );
+
+        let (discord_dot_brush, discord_text_brush) =
+            discord_capsule_style(&snapshot, self.config.presence_enabled, resources);
+        fill_circle(target, cap_mid_x + 9.0, cap_mid_y, 2.75, discord_dot_brush);
+        draw_text_wide(
+            target,
+            w!("Discord"),
+            &self.formats.capsule,
+            D2D_RECT_F {
+                left: cap_mid_x + 15.0,
+                top: STATUS_CAPSULE_TOP,
+                right: STATUS_CAPSULE_RIGHT - 3.0,
+                bottom: STATUS_CAPSULE_BOTTOM,
+            },
+            discord_text_brush,
+        );
+
+        let title_text = snapshot
+            .track_title
+            .as_deref()
+            .unwrap_or("No active TIDAL playback");
+        let title_brush = if snapshot.track_title.is_some() {
+            &resources.brush_text_white
+        } else {
+            &resources.brush_text_muted
+        };
+        draw_text_str(
+            target,
+            title_text,
+            &self.formats.track_title,
+            D2D_RECT_F {
+                left: CARD_CONTENT_LEFT,
+                top: TRACK_TITLE_TOP,
+                right: CARD_CONTENT_RIGHT,
+                bottom: TRACK_TITLE_BOTTOM,
+            },
+            title_brush,
+        );
+
+        let live_pos_ms = snapshot.effective_position_ms(unix_now_ms());
+        let progress = snapshot
+            .track_title
+            .as_ref()
+            .and_then(|_| format_track_progress(live_pos_ms, snapshot.duration_ms));
+        let sub_text = if !snapshot.artist.is_empty() {
+            if !snapshot.album.is_empty() {
+                format!("{} • {}", snapshot.artist, snapshot.album)
+            } else {
+                snapshot.artist.clone()
+            }
+        } else {
+            String::new()
+        };
+        let sub_right = if progress.is_some() {
+            232.0
+        } else {
+            CARD_CONTENT_RIGHT
+        };
+        draw_text_str(
+            target,
+            &sub_text,
+            &self.formats.track_subtitle,
+            D2D_RECT_F {
+                left: CARD_CONTENT_LEFT,
+                top: TRACK_SUBTITLE_TOP,
+                right: sub_right,
+                bottom: TRACK_SUBTITLE_BOTTOM,
+            },
+            &resources.brush_text_muted,
+        );
+        if let Some(progress_text) = progress {
+            draw_text_str(
+                target,
+                &progress_text,
+                &self.formats.track_progress,
+                D2D_RECT_F {
+                    left: 236.0,
+                    top: TRACK_SUBTITLE_TOP,
+                    right: CARD_CONTENT_RIGHT,
+                    bottom: TRACK_SUBTITLE_BOTTOM,
+                },
+                &resources.brush_text_muted,
+            );
+        }
+
+        let bar_rect = D2D_RECT_F {
+            left: CARD_CONTENT_LEFT,
+            top: PROGRESS_BAR_TOP,
+            right: CARD_CONTENT_RIGHT,
+            bottom: PROGRESS_BAR_BOTTOM,
+        };
+        let bar_radius = (PROGRESS_BAR_BOTTOM - PROGRESS_BAR_TOP) / 2.0;
+        fill_rounded(
+            target,
+            bar_rect,
+            bar_radius,
+            &resources.brush_progress_track,
+        );
+        if snapshot.track_title.is_some()
+            && let Some(ratio) = compute_progress_ratio(live_pos_ms, snapshot.duration_ms)
+        {
+            let total_w = CARD_CONTENT_RIGHT - CARD_CONTENT_LEFT;
+            let fill_w = if ratio > 0.0 {
+                (total_w * ratio).max(PROGRESS_BAR_BOTTOM - PROGRESS_BAR_TOP)
+            } else {
+                0.0
+            };
+            if fill_w > 0.0 {
+                let fill_brush = if snapshot.state == Some(PlaybackState::Paused) {
+                    &resources.brush_progress_paused
+                } else {
+                    &resources.brush_progress_playing
+                };
+                fill_rounded(
+                    target,
+                    D2D_RECT_F {
+                        left: CARD_CONTENT_LEFT,
+                        top: PROGRESS_BAR_TOP,
+                        right: (CARD_CONTENT_LEFT + fill_w).min(CARD_CONTENT_RIGHT),
+                        bottom: PROGRESS_BAR_BOTTOM,
+                    },
+                    bar_radius,
+                    fill_brush,
+                );
+            }
+        }
+
+        draw_text_wide(
+            target,
+            w!("GENERAL & BEHAVIOR"),
+            &self.formats.section_title,
+            D2D_RECT_F {
+                left: 16.0,
+                top: GENERAL_TITLE_TOP,
+                right: CONTROL_RIGHT,
+                bottom: GENERAL_TITLE_TOP + 16.0,
+            },
+            &resources.brush_text_dim,
+        );
+
+        draw_toggle_row(
+            &ctx,
+            ROW_PRESENCE_TOP,
+            w!("Discord Presence"),
+            ControlId::TogglePresence,
+            self.anims.presence.current,
+        );
+        draw_toggle_row(
+            &ctx,
+            ROW_AUTOSTART_TOP,
+            w!("Start with Windows"),
+            ControlId::ToggleAutostart,
+            self.anims.autostart.current,
+        );
+        let pause_open = self.open_dropdown == Some(DropdownKind::PauseBehavior);
+        let pause_label = self.config.pause_behavior.label();
+        draw_dropdown_row(
+            &ctx,
+            if pause_open {
+                &self.geometries.chevron_up
+            } else {
+                &self.geometries.chevron_down
+            },
+            ROW_PAUSE_BEHAVIOR_TOP,
+            w!("Pause Behavior"),
+            &pause_label,
+            ControlId::DropdownPauseBehavior,
+            pause_open,
+        );
+        draw_toggle_row(
+            &ctx,
+            ROW_LISTEN_BUTTON_TOP,
+            w!("\"Listen on TIDAL\" Button"),
+            ControlId::ToggleListenButton,
+            self.anims.listen_btn.current,
+        );
+        draw_toggle_row(
+            &ctx,
+            ROW_TIMESTAMPS_TOP,
+            w!("Track Timestamps"),
+            ControlId::ToggleTimestamps,
+            self.anims.timestamps.current,
+        );
+        let display_open = self.open_dropdown == Some(DropdownKind::StatusDisplay);
+        draw_dropdown_row(
+            &ctx,
+            if display_open {
+                &self.geometries.chevron_up
+            } else {
+                &self.geometries.chevron_down
+            },
+            ROW_STATUS_DISPLAY_TOP,
+            w!("Compact Display"),
+            self.config.status_display.label(),
+            ControlId::DropdownStatusDisplay,
+            display_open,
+        );
+
+        let country_placeholder = format!("Auto ({})", system_country_code());
+        draw_input_row(
+            &ctx,
+            &TextInputView {
+                row_top: ROW_COUNTRY_INPUT_TOP,
+                input_left: COUNTRY_INPUT_LEFT,
+                label: w!("Catalog Region (ISO)"),
+                text: &self.country_state.text,
+                placeholder: &country_placeholder,
+                placeholder_muted: false,
+                editing: self.country_state.focused,
+                is_valid: config::is_valid_country_code(&self.country_state.text),
+                control: ControlId::CountryInput,
+            },
+        );
+        draw_input_row(
+            &ctx,
+            &TextInputView {
+                row_top: ROW_DISCORD_APP_ID_TOP,
+                input_left: DISCORD_APP_ID_INPUT_LEFT,
+                label: w!("Discord App ID"),
+                text: &self.discord_app_id_state.text,
+                placeholder: "Default (TIDAL)",
+                placeholder_muted: true,
+                editing: self.discord_app_id_state.focused,
+                is_valid: config::is_valid_discord_app_id(&self.discord_app_id_state.text),
+                control: ControlId::DiscordAppIdInput,
+            },
+        );
+        draw_toggle_row(
+            &ctx,
+            ROW_DIAGNOSTICS_TOP,
+            w!("Diagnostic Log"),
+            ControlId::ToggleDiagnostics,
+            self.anims.diagnostics.current,
+        );
+
+        draw_text_wide(
+            target,
+            w!("ARTWORK PROVIDERS (PRIORITY ORDER)"),
+            &self.formats.section_title,
+            D2D_RECT_F {
+                left: 16.0,
+                top: PROVIDERS_TITLE_TOP,
+                right: CONTROL_RIGHT,
+                bottom: PROVIDERS_TITLE_TOP + 16.0,
+            },
+            &resources.brush_text_dim,
+        );
+
+        for idx in 0..3 {
+            const PRIORITY_LABELS: [PCWSTR; 3] = [w!("#1"), w!("#2"), w!("#3")];
+            let base_top = (idx as f32).mul_add(PROVIDERS_ROW_STRIDE, PROVIDERS_ROW_START_Y);
+            let num_rect = D2D_RECT_F {
+                left: 16.0,
+                top: base_top + 1.0,
+                right: 38.0,
+                bottom: base_top + ROW_HEIGHT - 1.0,
+            };
+            fill_rounded(target, num_rect, 4.0, &resources.brush_badge_bg);
+            draw_rounded(target, num_rect, 4.0, &resources.brush_card_border, 1.0);
+            if let Some(&badge_label) = PRIORITY_LABELS.get(idx) {
+                draw_text_wide(
+                    target,
+                    badge_label,
+                    &self.formats.button,
+                    num_rect,
+                    &resources.brush_text_muted,
+                );
+            }
+        }
+
+        let mut draw_order = [0usize, 1, 2];
+        draw_order.sort_by_key(|&i| {
+            let y = self.anims.provider_y_offsets[i].current;
+            if y > 0.1 { 2 } else { i32::from(y < -0.1) }
+        });
+
+        for idx in draw_order {
+            let Some(rule) = self.config.artwork_providers.get(idx) else {
+                continue;
+            };
+            let y_offset = self.anims.provider_y_offsets[idx].current;
+            let row_settled = y_offset.abs() < 1.0;
+            let row_top =
+                (idx as f32).mul_add(PROVIDERS_ROW_STRIDE, PROVIDERS_ROW_START_Y) + y_offset;
+            let row_bottom = row_top + ROW_HEIGHT;
+
+            if y_offset.abs() > 0.1 {
+                fill_rounded(
+                    target,
+                    D2D_RECT_F {
+                        left: 42.0,
+                        top: row_top - 1.0,
+                        right: 336.0,
+                        bottom: row_bottom + 1.0,
+                    },
+                    4.0,
+                    &resources.brush_switch_knob,
+                );
+            }
+
+            let is_active = snapshot.artwork_provider == Some(rule.provider)
+                || snapshot.artwork_status == ArtworkStatus::Resolved(rule.provider);
+            let text_brush = if is_active {
+                &resources.brush_turquoise
+            } else if rule.enabled {
+                &resources.brush_text_white
+            } else {
+                &resources.brush_text_dim
+            };
+            draw_text_str(
+                target,
+                rule.provider.label(),
+                &self.formats.label,
+                D2D_RECT_F {
+                    left: 44.0,
+                    top: row_top,
+                    right: 170.0,
+                    bottom: row_bottom,
+                },
+                text_brush,
+            );
+
+            if is_active {
+                fill_circle(
+                    target,
+                    178.0,
+                    row_top + 12.0,
+                    2.5,
+                    &resources.brush_turquoise,
+                );
+                draw_text_wide(
+                    target,
+                    w!("Active"),
+                    &self.formats.capsule,
+                    D2D_RECT_F {
+                        left: 184.0,
+                        top: row_top,
+                        right: 232.0,
+                        bottom: row_bottom,
+                    },
+                    &resources.brush_turquoise,
+                );
+            }
+
+            let up_rect = D2D_RECT_F {
+                left: 236.0,
+                top: row_top + 1.0,
+                right: 258.0,
+                bottom: row_bottom - 1.0,
+            };
+            let up_active = idx > 0;
+            let up_hovered =
+                row_settled && self.hovered_control == Some(ControlId::ProviderUp(idx));
+            let up_bg = if up_active && up_hovered {
+                &resources.brush_badge_hover
+            } else if up_active {
+                &resources.brush_badge_bg
+            } else {
+                &resources.brush_input_bg
+            };
+            fill_rounded(target, up_rect, 4.0, up_bg);
+            draw_rounded(target, up_rect, 4.0, &resources.brush_card_border, 1.0);
+            let up_brush = if up_active && up_hovered {
+                &resources.brush_text_white
+            } else if up_active {
+                &resources.brush_text_muted
+            } else {
+                &resources.brush_text_dim
+            };
+            draw_chevron(
+                &self.geometries.chevron_up,
+                target,
+                247.0,
+                row_top + 12.0,
+                up_brush,
+                &resources.stroke_style,
+            );
+            if up_active && row_settled && self.focused_control == Some(ControlId::ProviderUp(idx))
+            {
+                draw_focus_ring(target, up_rect, 4.0, &resources.brush_input_focus);
+            }
+
+            let down_rect = D2D_RECT_F {
+                left: 262.0,
+                top: row_top + 1.0,
+                right: 284.0,
+                bottom: row_bottom - 1.0,
+            };
+            let down_active = idx < 2;
+            let down_hovered =
+                row_settled && self.hovered_control == Some(ControlId::ProviderDown(idx));
+            let down_bg = if down_active && down_hovered {
+                &resources.brush_badge_hover
+            } else if down_active {
+                &resources.brush_badge_bg
+            } else {
+                &resources.brush_input_bg
+            };
+            fill_rounded(target, down_rect, 4.0, down_bg);
+            draw_rounded(target, down_rect, 4.0, &resources.brush_card_border, 1.0);
+            let down_brush = if down_active && down_hovered {
+                &resources.brush_text_white
+            } else if down_active {
+                &resources.brush_text_muted
+            } else {
+                &resources.brush_text_dim
+            };
+            draw_chevron(
+                &self.geometries.chevron_down,
+                target,
+                273.0,
+                row_top + 12.0,
+                down_brush,
+                &resources.stroke_style,
+            );
+            if down_active
+                && row_settled
+                && self.focused_control == Some(ControlId::ProviderDown(idx))
+            {
+                draw_focus_ring(target, down_rect, 4.0, &resources.brush_input_focus);
+            }
+
+            let provider_toggle_rect = D2D_RECT_F {
+                left: 298.0,
+                top: row_top + 1.0,
+                right: CONTROL_RIGHT,
+                bottom: row_bottom - 1.0,
+            };
+            draw_pill_toggle(
+                target,
+                resources,
+                provider_toggle_rect,
+                self.anims.providers[idx].current,
+                row_settled && self.hovered_control == Some(ControlId::ProviderToggle(idx)),
+            );
+            if row_settled && self.focused_control == Some(ControlId::ProviderToggle(idx)) {
+                draw_focus_ring(
+                    target,
+                    provider_toggle_rect,
+                    (provider_toggle_rect.bottom - provider_toggle_rect.top) / 2.0,
+                    &resources.brush_input_focus,
+                );
+            }
+        }
+
+        let tip_rect = D2D_RECT_F {
+            left: 12.0,
+            top: FOOTER_TOP,
+            right: 262.0,
+            bottom: FOOTER_BOTTOM,
+        };
+        fill_rounded(target, tip_rect, 6.0, &resources.brush_card);
+        draw_rounded(target, tip_rect, 6.0, &resources.brush_card_border, 1.0);
+
+        let active_control = self.hovered_control.or(self.focused_control);
+        let (tooltip_text, is_error_tooltip) = resolve_footer_tooltip(
+            active_control,
+            &snapshot,
+            self.last_error_notice.as_deref(),
+            self.last_error_control,
+        );
+        let tooltip_brush = if is_error_tooltip {
+            &resources.brush_status_error
+        } else {
+            &resources.brush_text_muted
+        };
+        draw_text_str(
+            target,
+            &tooltip_text,
+            &self.formats.tooltip,
+            D2D_RECT_F {
+                left: 20.0,
+                top: FOOTER_TOP + 5.0,
+                right: 254.0,
+                bottom: FOOTER_BOTTOM - 5.0,
+            },
+            tooltip_brush,
+        );
+
+        let quit_rect = D2D_RECT_F {
+            left: 270.0,
+            top: FOOTER_TOP,
+            right: 338.0,
+            bottom: FOOTER_BOTTOM,
+        };
+        let quit_hovered = self.hovered_control == Some(ControlId::QuitButton);
+        let quit_focused = self.focused_control == Some(ControlId::QuitButton);
+        let (quit_bg, quit_border, quit_text_brush) = if quit_hovered {
+            (
+                &resources.brush_quit_hover,
+                &resources.brush_red,
+                &resources.brush_text_white,
+            )
+        } else if quit_focused {
+            (
+                &resources.brush_badge_bg,
+                &resources.brush_card_border,
+                &resources.brush_text_white,
+            )
+        } else {
+            (
+                &resources.brush_badge_bg,
+                &resources.brush_card_border,
+                &resources.brush_text_muted,
+            )
+        };
+        fill_rounded(target, quit_rect, 6.0, quit_bg);
+        draw_rounded(target, quit_rect, 6.0, quit_border, 1.0);
+        if quit_focused {
+            draw_focus_ring(target, quit_rect, 6.0, &resources.brush_input_focus);
+        }
+        draw_text_wide(
+            target,
+            w!("Quit"),
+            &self.formats.button,
+            quit_rect,
+            quit_text_brush,
+        );
+
+        if let Some(open_kind) = self.open_dropdown {
+            draw_open_dropdown(&ctx, open_kind, &self.config, self.dropdown_highlighted);
+        }
+
+        let end_res = unsafe { target.EndDraw(None, None) };
+        if let Err(err) = end_res {
+            if err.code().0 != D2DERR_RECREATE_TARGET_CODE {
+                diagnostics::log_warn("ui", &format!("Direct2D EndDraw failed: {err:#}"));
+            }
+            self.render_resources = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ArtworkProvider;
+
+    #[test]
+    fn format_track_progress_formats_mm_ss_and_clamps() {
+        assert_eq!(format_track_progress(0, 0), None);
+        assert_eq!(format_track_progress(10_000, -1), None);
+        assert_eq!(
+            format_track_progress(65_400, 215_900),
+            Some("01:05 / 03:35".to_owned())
+        );
+        assert_eq!(
+            format_track_progress(300_000, 180_000),
+            Some("03:00 / 03:00".to_owned())
+        );
+        assert_eq!(
+            format_track_progress(-5_000, 180_000),
+            Some("00:00 / 03:00".to_owned())
+        );
+    }
+
+    #[test]
+    fn compute_progress_ratio_handles_zero_and_clamps() {
+        assert_eq!(compute_progress_ratio(0, 0), None);
+        assert_eq!(compute_progress_ratio(1_000, -5), None);
+        assert_eq!(compute_progress_ratio(0, 100_000), Some(0.0));
+        assert_eq!(compute_progress_ratio(50_000, 100_000), Some(0.5));
+        assert_eq!(compute_progress_ratio(150_000, 100_000), Some(1.0));
+        assert_eq!(compute_progress_ratio(-500, 100_000), Some(0.0));
+    }
+
+    #[test]
+    fn resolve_footer_tooltip_handles_status_capsule_and_errors() {
+        let snap = UiStatusSnapshot {
+            track_title: Some("Song".to_owned()),
+            state: Some(PlaybackState::Playing),
+            artwork_status: ArtworkStatus::Resolved(ArtworkProvider::Tidal),
+            discord_state: DiscordConnectionState::Connected,
+            status_note: Some("Rich Presence active".to_owned()),
+            ..UiStatusSnapshot::default()
+        };
+
+        let (tip, is_err) =
+            resolve_footer_tooltip(Some(ControlId::StatusCapsule), &snap, None, None);
+        assert!(!is_err);
+        assert!(tip.contains("Discord: Connected"));
+        assert!(tip.contains("Artwork: TIDAL"));
+        assert!(tip.contains("Rich Presence active"));
+
+        let snap_paused = UiStatusSnapshot {
+            discord_state: DiscordConnectionState::PausedCleared,
+            artwork_status: ArtworkStatus::Searching,
+            ..UiStatusSnapshot::default()
+        };
+        let (tip_paused, _) =
+            resolve_footer_tooltip(Some(ControlId::StatusCapsule), &snap_paused, None, None);
+        assert!(tip_paused.contains("Discord: Cleared (paused)"));
+        assert!(tip_paused.contains("Artwork: Searching..."));
+
+        let (err_idle, is_err_idle) = resolve_footer_tooltip(
+            None,
+            &snap,
+            Some("Failed to save settings: access denied"),
+            Some(ControlId::TogglePresence),
+        );
+        assert!(is_err_idle);
+        assert!(err_idle.contains("Failed to save settings"));
+
+        let (err_same, is_err_same) = resolve_footer_tooltip(
+            Some(ControlId::TogglePresence),
+            &snap,
+            Some("Failed to save settings: access denied"),
+            Some(ControlId::TogglePresence),
+        );
+        assert!(is_err_same);
+        assert!(err_same.contains("Failed to save settings"));
+
+        let (other_tip, is_err_other) = resolve_footer_tooltip(
+            Some(ControlId::QuitButton),
+            &snap,
+            Some("Failed to save settings: access denied"),
+            Some(ControlId::TogglePresence),
+        );
+        assert!(!is_err_other);
+        assert!(other_tip.contains("Quits"));
+    }
+}
