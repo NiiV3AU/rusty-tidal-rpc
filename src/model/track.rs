@@ -1,6 +1,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_DISCORD_IMAGE_URL_LEN: usize = 256;
+const MAX_DISCORD_FIELD_URL_LEN: usize = 256;
 const MAX_DISCORD_BUTTON_URL_LEN: usize = 512;
 
 pub(crate) fn unix_now_ms() -> i64 {
@@ -89,12 +90,20 @@ impl Track {
     }
 }
 
+fn is_valid_https_url(url: &str, max_len: usize) -> bool {
+    url.starts_with("https://") && url.len() <= max_len
+}
+
 pub(crate) fn is_valid_artwork_url(url: &str) -> bool {
-    url.starts_with("https://") && url.len() <= MAX_DISCORD_IMAGE_URL_LEN
+    is_valid_https_url(url, MAX_DISCORD_IMAGE_URL_LEN)
+}
+
+pub(crate) fn is_valid_field_url(url: &str) -> bool {
+    is_valid_https_url(url, MAX_DISCORD_FIELD_URL_LEN)
 }
 
 pub(crate) fn is_valid_track_url(url: &str) -> bool {
-    url.starts_with("https://") && url.len() <= MAX_DISCORD_BUTTON_URL_LEN
+    is_valid_https_url(url, MAX_DISCORD_BUTTON_URL_LEN)
 }
 
 #[cfg(test)]

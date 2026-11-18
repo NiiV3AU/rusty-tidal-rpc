@@ -193,20 +193,31 @@ impl TextFormats {
 
 pub(crate) struct CachedGeometries {
     pub(crate) diamond: ID2D1PathGeometry,
+    pub(crate) half_diamond: ID2D1PathGeometry,
     pub(crate) chevron_up: ID2D1PathGeometry,
     pub(crate) chevron_down: ID2D1PathGeometry,
 }
 
 impl CachedGeometries {
     pub(crate) fn new(factory: &ID2D1Factory) -> WinResult<Self> {
+        let r = 2.5;
         let diamond = unsafe {
             let geom = factory.CreatePathGeometry()?;
             let sink = geom.Open()?;
-            let r = 2.5;
             sink.BeginFigure(Vector2::new(0.0, -r), D2D1_FIGURE_BEGIN_FILLED);
             sink.AddLine(Vector2::new(r, 0.0));
             sink.AddLine(Vector2::new(0.0, r));
             sink.AddLine(Vector2::new(-r, 0.0));
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            geom
+        };
+        let half_diamond = unsafe {
+            let geom = factory.CreatePathGeometry()?;
+            let sink = geom.Open()?;
+            sink.BeginFigure(Vector2::new(-r, 0.0), D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2::new(r, 0.0));
+            sink.AddLine(Vector2::new(0.0, r));
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             sink.Close()?;
             geom
@@ -227,6 +238,7 @@ impl CachedGeometries {
 
         Ok(Self {
             diamond,
+            half_diamond,
             chevron_up: make_chevron(2.0, -2.2)?,
             chevron_down: make_chevron(-2.0, 2.2)?,
         })
@@ -241,6 +253,7 @@ pub(crate) struct RenderResources {
     pub(crate) brush_card_border: ID2D1SolidColorBrush,
     pub(crate) brush_text_white: ID2D1SolidColorBrush,
     pub(crate) brush_text_muted: ID2D1SolidColorBrush,
+    pub(crate) brush_text_placeholder: ID2D1SolidColorBrush,
     pub(crate) brush_text_dim: ID2D1SolidColorBrush,
     pub(crate) brush_turquoise: ID2D1SolidColorBrush,
     pub(crate) brush_amber: ID2D1SolidColorBrush,
@@ -252,7 +265,13 @@ pub(crate) struct RenderResources {
     pub(crate) brush_quit_hover: ID2D1SolidColorBrush,
     pub(crate) brush_badge_bg: ID2D1SolidColorBrush,
     pub(crate) brush_badge_hover: ID2D1SolidColorBrush,
+    pub(crate) brush_badge_pressed: ID2D1SolidColorBrush,
     pub(crate) brush_input_bg: ID2D1SolidColorBrush,
+    pub(crate) brush_input_hover_bg: ID2D1SolidColorBrush,
+    pub(crate) brush_input_active_bg: ID2D1SolidColorBrush,
+    pub(crate) brush_input_saved_border: ID2D1SolidColorBrush,
+    pub(crate) brush_control_hover_border: ID2D1SolidColorBrush,
+    pub(crate) brush_control_active_border: ID2D1SolidColorBrush,
     pub(crate) brush_input_focus: ID2D1SolidColorBrush,
     pub(crate) brush_logo_bg: ID2D1SolidColorBrush,
     pub(crate) brush_progress_track: ID2D1SolidColorBrush,
@@ -278,6 +297,8 @@ impl RenderResources {
             let brush_text_white = target.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None)?;
             let brush_text_muted =
                 target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.55), None)?;
+            let brush_text_placeholder =
+                target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.42), None)?;
             let brush_text_dim = target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.35), None)?;
             let brush_turquoise = target.CreateSolidColorBrush(&rgba(51, 255, 238, 1.0), None)?;
             let brush_amber = target.CreateSolidColorBrush(&rgba(255, 159, 64, 1.0), None)?;
@@ -291,18 +312,30 @@ impl RenderResources {
             let brush_badge_bg = target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
             let brush_badge_hover =
                 target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.15), None)?;
+            let brush_badge_pressed =
+                target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.21), None)?;
             let brush_input_bg = target.CreateSolidColorBrush(&rgba(20, 20, 20, 1.0), None)?;
+            let brush_input_hover_bg =
+                target.CreateSolidColorBrush(&rgba(28, 28, 32, 1.0), None)?;
+            let brush_input_active_bg =
+                target.CreateSolidColorBrush(&rgba(34, 34, 39, 1.0), None)?;
+            let brush_input_saved_border =
+                target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.16), None)?;
+            let brush_control_hover_border =
+                target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.26), None)?;
+            let brush_control_active_border =
+                target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.50), None)?;
             let brush_input_focus = target.CreateSolidColorBrush(&rgba(51, 255, 238, 1.0), None)?;
             let brush_logo_bg = target.CreateSolidColorBrush(&rgba(16, 15, 13, 1.0), None)?;
             let brush_progress_track =
                 target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.08), None)?;
             let brush_progress_playing =
-                target.CreateSolidColorBrush(&rgba(51, 255, 238, 0.45), None)?;
+                target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.52), None)?;
             let brush_progress_paused =
-                target.CreateSolidColorBrush(&rgba(255, 159, 64, 0.42), None)?;
+                target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.22), None)?;
             let brush_dropdown_bg = target.CreateSolidColorBrush(&rgba(30, 30, 35, 1.0), None)?;
             let brush_dropdown_border =
-                target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.14), None)?;
+                target.CreateSolidColorBrush(&rgba(255, 255, 255, 0.22), None)?;
             let brush_dropdown_shadow = target.CreateSolidColorBrush(&rgba(0, 0, 0, 0.45), None)?;
 
             let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
@@ -324,6 +357,7 @@ impl RenderResources {
                 brush_card_border,
                 brush_text_white,
                 brush_text_muted,
+                brush_text_placeholder,
                 brush_text_dim,
                 brush_turquoise,
                 brush_amber,
@@ -335,7 +369,13 @@ impl RenderResources {
                 brush_quit_hover,
                 brush_badge_bg,
                 brush_badge_hover,
+                brush_badge_pressed,
                 brush_input_bg,
+                brush_input_hover_bg,
+                brush_input_active_bg,
+                brush_input_saved_border,
+                brush_control_hover_border,
+                brush_control_active_border,
                 brush_input_focus,
                 brush_logo_bg,
                 brush_progress_track,

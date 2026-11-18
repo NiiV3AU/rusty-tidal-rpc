@@ -29,18 +29,18 @@ jobs:
       - name: Prepare release files
         shell: pwsh
         run: |
-          $name = "tidal-rpc-rust-windows-x64.exe"
-          Copy-Item "target/release/tidal-rpc-rust.exe" $name
+          $name = "rusty-tidal-rpc-windows-x64.exe"
+          Copy-Item "target/release/rusty-tidal-rpc.exe" $name
           $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
           "$hash  $name" | Set-Content "$name.sha256" -Encoding ascii
       - name: Generate build provenance attestation
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: tidal-rpc-rust-windows-x64.exe
+          subject-path: rusty-tidal-rpc-windows-x64.exe
       - name: Publish GitHub release
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $name = "tidal-rpc-rust-windows-x64.exe"
+          $name = "rusty-tidal-rpc-windows-x64.exe"
           gh release create "${{ github.ref_name }}" $name "$name.sha256" --generate-notes --title "${{ github.ref_name }}"

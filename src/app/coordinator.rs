@@ -27,8 +27,89 @@ use crate::{
 const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
 const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(15);
-const CHANGING_GRACE_PERIOD: Duration = Duration::from_millis(1_500);
+const TRANSITION_GRACE_PERIOD: Duration = Duration::from_millis(1_800);
+const TIMELINE_JITTER_TOLERANCE_MS: u64 = 1_500;
 const ARTWORK_CACHE_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+fn stabilize_track_timeline(prev: Option<&Track>, track: &mut Track, now_ms: i64) {
+    if track.state != PlaybackState::Playing {
+        return;
+    }
+
+    if let Some(previous) = prev
+        && previous.key() == track.key()
+    {
+        if previous.state == PlaybackState::Paused {
+            let stale_resume_timestamp = track.timeline_updated_unix_ms <= 0
+                || (track.position_ms == previous.position_ms
+                    && track.timeline_updated_unix_ms <= previous.timeline_updated_unix_ms)
+                || (track
+                    .effective_position_ms(now_ms)
+                    .abs_diff(previous.position_ms)
+                    >= TIMELINE_JITTER_TOLERANCE_MS
+                    && track.timeline_updated_unix_ms <= previous.timeline_updated_unix_ms);
+            if stale_resume_timestamp {
+                track.timeline_updated_unix_ms = now_ms;
+            }
+            return;
+        }
+
+        if track.timeline_updated_unix_ms <= 0 {
+            let predicted = previous.effective_position_ms(now_ms);
+            if predicted.abs_diff(track.position_ms) < TIMELINE_JITTER_TOLERANCE_MS {
+                track.position_ms = previous.position_ms;
+                track.timeline_updated_unix_ms = previous.timeline_updated_unix_ms;
+            } else {
+                track.timeline_updated_unix_ms = now_ms;
+            }
+            return;
+        }
+
+        let predicted = previous.effective_position_ms(now_ms);
+        let incoming_eff = track.effective_position_ms(now_ms);
+        if predicted.abs_diff(incoming_eff) < TIMELINE_JITTER_TOLERANCE_MS {
+            track.position_ms = previous.position_ms;
+            track.timeline_updated_unix_ms = previous.timeline_updated_unix_ms;
+        }
+        return;
+    }
+
+    if track.timeline_updated_unix_ms <= 0 {
+        track.timeline_updated_unix_ms = now_ms;
+    }
+}
+
+fn log_presence_transition(
+    from: DiscordConnectionState,
+    to: DiscordConnectionState,
+    note: Option<&str>,
+) {
+    let suffix = note.map_or_else(String::new, |n| format!(" ({n})"));
+    diagnostics::log_info(
+        "discord",
+        &format!("Presence state: {from:?} -> {to:?}{suffix}"),
+    );
+}
+
+fn write_status_snapshot(snapshot_lock: &RwLock<UiStatusSnapshot>, next: UiStatusSnapshot) -> bool {
+    let next_note = next.status_note.clone();
+    let mut transition: Option<(DiscordConnectionState, DiscordConnectionState)> = None;
+    let changed = snapshot_lock.write().is_ok_and(|mut snap| {
+        if *snap == next {
+            false
+        } else {
+            if snap.discord_state != next.discord_state {
+                transition = Some((snap.discord_state, next.discord_state));
+            }
+            *snap = next;
+            true
+        }
+    });
+    if let Some((from, to)) = transition {
+        log_presence_transition(from, to, next_note.as_deref());
+    }
+    changed
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PauseDelayState {
@@ -202,7 +283,7 @@ struct CoordinatorState<N: UiNotifier> {
     current_provider: Option<ArtworkProvider>,
     inflight_artwork: Option<TrackKey>,
     last_artwork_error: Option<TrackKey>,
-    changing_since: Option<Instant>,
+    holdover_since: Option<Instant>,
     paused_since: Option<Instant>,
     consecutive_media_errors: u32,
 }
@@ -230,13 +311,28 @@ impl<N: UiNotifier> CoordinatorState<N> {
     }
 
     fn clear_track_state(&mut self) {
+        if self.current_track.is_some() {
+            diagnostics::log_info("media", "SMTC cleared active track");
+        }
         self.discord.clear();
         self.artwork_worker.cancel_inflight();
         self.current_track = None;
         self.current_provider = None;
         self.inflight_artwork = None;
         self.last_artwork_error = None;
+        self.holdover_since = None;
         self.paused_since = None;
+    }
+
+    fn apply_transient_holdover(&mut self) {
+        if self.current_track.is_some() {
+            let started = self.holdover_since.get_or_insert_with(Instant::now);
+            if started.elapsed() >= TRANSITION_GRACE_PERIOD {
+                self.clear_track_state();
+            }
+        } else {
+            self.holdover_since = None;
+        }
     }
 
     fn resolve_artwork(
@@ -293,6 +389,13 @@ impl<N: UiNotifier> CoordinatorState<N> {
                         providers,
                     });
                     if sent {
+                        diagnostics::log_info(
+                            "artwork",
+                            &format!(
+                                "Searching artwork for \"{} — {}\"",
+                                track.artist, track.title
+                            ),
+                        );
                         self.inflight_artwork = Some(key);
                     }
                 }
@@ -304,8 +407,23 @@ impl<N: UiNotifier> CoordinatorState<N> {
         self.media_dirty.store(false, Ordering::Release);
         match media.current() {
             Ok(MediaSnapshot::Track(mut track)) => {
-                self.changing_since = None;
+                self.holdover_since = None;
                 self.consecutive_media_errors = 0;
+                stabilize_track_timeline(self.current_track.as_ref(), &mut track, unix_now_ms());
+                let track_or_state_changed = self
+                    .current_track
+                    .as_ref()
+                    .map(|prev| (prev.key(), prev.state))
+                    != Some((track.key(), track.state));
+                if track_or_state_changed {
+                    diagnostics::log_info(
+                        "media",
+                        &format!(
+                            "SMTC {:?}: {} — {} ({}ms)",
+                            track.state, track.artist, track.title, track.duration_ms
+                        ),
+                    );
+                }
                 if self.config.presence_enabled {
                     let preserve_existing = self
                         .current_track
@@ -326,23 +444,18 @@ impl<N: UiNotifier> CoordinatorState<N> {
                 self.current_track = Some(track);
                 self.sync_paused_timer();
             }
-            Ok(MediaSnapshot::Changing) => {
+            Ok(MediaSnapshot::Changing | MediaSnapshot::Idle) => {
                 self.consecutive_media_errors = 0;
-                let started = self.changing_since.get_or_insert_with(Instant::now);
-                if started.elapsed() >= CHANGING_GRACE_PERIOD {
-                    self.clear_track_state();
-                }
-            }
-            Ok(MediaSnapshot::Idle) => {
-                self.changing_since = None;
-                self.consecutive_media_errors = 0;
-                self.clear_track_state();
+                self.apply_transient_holdover();
             }
             Err(error) => {
-                self.changing_since = None;
                 self.consecutive_media_errors = self.consecutive_media_errors.saturating_add(1);
                 diagnostics::log_warn("media", &format!("TIDAL media read failed: {error:#}"));
-                self.clear_track_state();
+                if self.consecutive_media_errors >= 3 {
+                    self.clear_track_state();
+                } else {
+                    self.apply_transient_holdover();
+                }
             }
         }
     }
@@ -435,15 +548,7 @@ impl<N: UiNotifier> CoordinatorState<N> {
             status_note,
         };
 
-        let changed = self.status_snapshot.write().is_ok_and(|mut snap| {
-            if *snap == next {
-                false
-            } else {
-                *snap = next;
-                true
-            }
-        });
-        if changed {
+        if write_status_snapshot(&self.status_snapshot, next) {
             self.notifier.notify_state_changed();
         }
     }
@@ -455,6 +560,21 @@ impl<N: UiNotifier> CoordinatorState<N> {
         need_publish_and_ui: &mut bool,
     ) {
         diagnostics::set_file_logging_enabled(new_config.diagnostic_logging);
+        if new_config != self.config {
+            diagnostics::log_info(
+                "config",
+                &format!(
+                    "Config updated (presence={}, pause={:?}, links={:?}, status={:?}, country={}, custom_app_id={}, diag={})",
+                    new_config.presence_enabled,
+                    new_config.pause_behavior,
+                    new_config.track_link_mode(),
+                    new_config.status_display,
+                    new_config.custom_country_code.as_deref().unwrap_or("auto"),
+                    new_config.discord_app_id.is_some(),
+                    new_config.diagnostic_logging,
+                ),
+            );
+        }
         let artwork_settings_changed = self.config.custom_country_code
             != new_config.custom_country_code
             || self.config.artwork_providers != new_config.artwork_providers;
@@ -516,8 +636,28 @@ impl<N: UiNotifier> CoordinatorState<N> {
                 diagnostics::log_warn("artwork", err);
             }
             self.last_artwork_error = Some(result.key.clone());
-        } else if self.last_artwork_error.as_ref() == Some(&result.key) {
-            self.last_artwork_error = None;
+        } else {
+            if let Some(provider) = result.provider
+                && result.url.is_some()
+            {
+                diagnostics::log_info(
+                    "artwork",
+                    &format!(
+                        "Resolved cover for \"{}\" via {} (listen_url={})",
+                        result.key.title,
+                        provider.short_badge(),
+                        result.track_url.is_some()
+                    ),
+                );
+            } else if result.url.is_none() {
+                diagnostics::log_info(
+                    "artwork",
+                    &format!("No artwork match for \"{}\"", result.key.title),
+                );
+            }
+            if self.last_artwork_error.as_ref() == Some(&result.key) {
+                self.last_artwork_error = None;
+            }
         }
 
         if let Some(ref mut track) = self.current_track
@@ -539,9 +679,9 @@ impl<N: UiNotifier> CoordinatorState<N> {
             });
         };
 
-        if let Some(since) = self.changing_since {
+        if let Some(since) = self.holdover_since {
             push(
-                CHANGING_GRACE_PERIOD
+                TRANSITION_GRACE_PERIOD
                     .saturating_sub(since.elapsed())
                     .clamp(Duration::from_millis(50), Duration::from_millis(250)),
             );
@@ -671,7 +811,7 @@ pub(crate) fn run_rpc<N: UiNotifier>(
         current_provider: None,
         inflight_artwork: None,
         last_artwork_error: None,
-        changing_since: None,
+        holdover_since: None,
         paused_since: None,
         consecutive_media_errors: 0,
     };
@@ -722,7 +862,7 @@ fn run_event_loop<N: UiNotifier>(
 
         let timed_out = events.is_empty();
         let mut need_media_refresh = timed_out
-            && (state.changing_since.is_some()
+            && (state.holdover_since.is_some()
                 || (state.config.presence_enabled && state.current_track.is_some()));
         let mut need_publish_and_ui = timed_out;
 
@@ -909,5 +1049,49 @@ mod tests {
             compute_artwork_status(Some(&track), None, None, None, &no_providers),
             ArtworkStatus::NoProvidersEnabled
         );
+    }
+
+    #[test]
+    fn stabilize_track_timeline_prevents_stale_resume_jump_and_jitter() {
+        let mut paused = sample_track(PlaybackState::Paused);
+        paused.position_ms = 30_000;
+        paused.timeline_updated_unix_ms = 1_000_000;
+
+        // Resuming after a 5-minute pause while SMTC still carries the old LastUpdatedTime
+        // must re-anchor to `now_ms` instead of leaping +5 minutes ahead.
+        let now_resume = 1_300_000;
+        let mut resumed = paused.clone();
+        resumed.state = PlaybackState::Playing;
+        stabilize_track_timeline(Some(&paused), &mut resumed, now_resume);
+        assert_eq!(resumed.position_ms, 30_000);
+        assert_eq!(resumed.timeline_updated_unix_ms, now_resume);
+        assert_eq!(resumed.effective_position_ms(now_resume + 2_000), 32_000);
+
+        // Minor SMTC clock jitter (< 1500ms) during steady playback keeps monotonic clock intact.
+        let mut jittered = resumed.clone();
+        jittered.position_ms = 32_300;
+        jittered.timeline_updated_unix_ms = now_resume + 2_000;
+        stabilize_track_timeline(Some(&resumed), &mut jittered, now_resume + 2_000);
+        assert_eq!(jittered.position_ms, 30_000);
+        assert_eq!(jittered.timeline_updated_unix_ms, now_resume);
+
+        // Genuine user seek (>= 1500ms) adopts the new SMTC position immediately.
+        let mut seeked = resumed.clone();
+        seeked.position_ms = 120_000;
+        seeked.timeline_updated_unix_ms = now_resume + 3_000;
+        stabilize_track_timeline(Some(&resumed), &mut seeked, now_resume + 3_000);
+        assert_eq!(seeked.position_ms, 120_000);
+        assert_eq!(seeked.timeline_updated_unix_ms, now_resume + 3_000);
+    }
+
+    #[test]
+    fn stabilize_track_timeline_initializes_missing_playing_clock() {
+        let mut track = sample_track(PlaybackState::Playing);
+        track.position_ms = 12_000;
+        track.timeline_updated_unix_ms = 0;
+
+        stabilize_track_timeline(None, &mut track, 2_000_000);
+        assert_eq!(track.timeline_updated_unix_ms, 2_000_000);
+        assert_eq!(track.effective_position_ms(2_005_000), 17_000);
     }
 }

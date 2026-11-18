@@ -20,7 +20,7 @@ use windows::{
 use crate::{
     config::types::AppConfig,
     platform::branding::{
-        LEGACY_REG_APP_KEY, LEGACY_REG_AUTOSTART_VAL, REG_APP_KEY, REG_AUTOSTART_VAL,
+        LEGACY_REG_APP_KEYS, LEGACY_REG_AUTOSTART_VALS, REG_APP_KEY, REG_AUTOSTART_VAL,
     },
 };
 
@@ -58,8 +58,13 @@ impl ConfigStore for Win32RegistryStore {
         if let Some(cfg) = try_load_config_in(REG_APP_KEY, CONFIG_JSON_VAL, PRESENCE_ENABLED_VAL) {
             return cfg;
         }
-        try_load_config_in(LEGACY_REG_APP_KEY, CONFIG_JSON_VAL, PRESENCE_ENABLED_VAL)
-            .unwrap_or_default()
+        for legacy_key in LEGACY_REG_APP_KEYS {
+            if let Some(cfg) = try_load_config_in(legacy_key, CONFIG_JSON_VAL, PRESENCE_ENABLED_VAL)
+            {
+                return cfg;
+            }
+        }
+        AppConfig::default()
     }
 
     fn save_config(&self, config: &AppConfig) -> Result<()> {
@@ -76,8 +81,10 @@ impl ConfigStore for Win32RegistryStore {
     fn set_autostart(&self, enabled: bool) -> Result<()> {
         let exe = std::env::current_exe()?;
         let res = set_autostart_in(RUN_KEY, REG_AUTOSTART_VAL, &exe, enabled);
-        if res.is_ok() && !enabled {
-            let _ = delete_reg_value_in(RUN_KEY, LEGACY_REG_AUTOSTART_VAL);
+        if res.is_ok() {
+            for legacy_val in LEGACY_REG_AUTOSTART_VALS {
+                let _ = delete_reg_value_in(RUN_KEY, legacy_val);
+            }
         }
         res
     }
@@ -528,7 +535,7 @@ mod tests {
 
     #[test]
     fn autostart_toggle_roundtrip() {
-        let store = MemoryConfigStore::new(PathBuf::from(r"C:\Apps\tidal-rpc-rust.exe"));
+        let store = MemoryConfigStore::new(PathBuf::from(r"C:\Apps\rusty-tidal-rpc.exe"));
 
         assert!(!store.is_autostart_enabled());
         assert!(store.set_autostart(true).is_ok());
@@ -539,14 +546,14 @@ mod tests {
 
     #[test]
     fn autostart_rejects_mismatched_executable_path() {
-        let exe = Path::new(r"C:\Apps\tidal-rpc-rust.exe");
+        let exe = Path::new(r"C:\Apps\rusty-tidal-rpc.exe");
         assert!(autostart_matches_exe(
-            r#""c:\apps\tidal-rpc-rust.exe""#,
+            r#""c:\apps\rusty-tidal-rpc.exe""#,
             exe
         ));
-        assert!(autostart_matches_exe(r"C:\Apps\tidal-rpc-rust.exe", exe));
+        assert!(autostart_matches_exe(r"C:\Apps\rusty-tidal-rpc.exe", exe));
         assert!(!autostart_matches_exe(
-            r#""C:\Old\tidal-discord-rpc.exe""#,
+            r#""C:\Old\tidal-rpc-rust.exe""#,
             exe
         ));
         assert!(!autostart_matches_exe("", exe));
@@ -592,6 +599,7 @@ mod tests {
             pause_behavior: PauseBehavior::ClearOnPause,
             status_display: StatusDisplayMode::AppName,
             show_listen_button: false,
+            link_track_metadata: true,
             show_timestamps: false,
             discord_app_id: Some("123456789012345678".to_string()),
             diagnostic_logging: true,
@@ -603,6 +611,8 @@ mod tests {
         assert_eq!(loaded, custom.sanitized());
         assert_eq!(loaded.custom_country_code.as_deref(), Some("GB"));
         assert!(!loaded.presence_enabled);
+        assert!(!loaded.show_listen_button);
+        assert!(loaded.link_track_metadata);
         assert!(!loaded.show_timestamps);
         assert_eq!(loaded.discord_app_id.as_deref(), Some("123456789012345678"));
         assert!(loaded.diagnostic_logging);

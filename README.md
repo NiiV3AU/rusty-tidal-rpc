@@ -1,4 +1,4 @@
-# TIDAL RPC (Rust)
+# Rusty TIDAL RPC
 
 A lightweight, native Win32 & Direct2D Discord Rich Presence tray utility for the TIDAL Desktop app on Windows.
 
@@ -16,16 +16,16 @@ A lightweight, native Win32 & Direct2D Discord Rich Presence tray utility for th
   1. **TIDAL Catalog Search** (Primary, with WinRT/user region detection and `1280x1280` cover URLs + direct `tidal.com/browse/track/{id}` links)
   2. **Deezer API** (Secondary token-free fallback, `1000x1000` covers)
   3. **Apple Music / iTunes API** (Tertiary fallback)
-  - Includes same-album cover reuse across tracks and a bounded 7-day disk cache under `%LOCALAPPDATA%\tidal-rpc-rust\artwork-cache.json`.
+  - Includes same-album cover reuse across tracks and a bounded 7-day disk cache under `%LOCALAPPDATA%\rusty-tidal-rpc\artwork-cache.json`.
 - **Configurable Pause & Presence Behavior**:
   - **Pause Behavior**: Keep paused timestamp, clear after delay (`Clear (5m)` / `30–3600s`), or clear immediately on pause.
   - **Status Display**: Song Title, Artist Name, or App Name (`TIDAL`).
-  - **Timestamps & Listen Button**: Independently toggleable.
-  - **Diagnostic Logging**: Opt-in rotating log (`%LOCALAPPDATA%\tidal-rpc-rust\diagnostics.log`) plus an always-active in-memory ringbuffer and panic hook.
+  - **Timestamps & TIDAL Links**: Toggleable track timestamps and configurable TIDAL links (*Button + Links*, *Button Only*, *Links Only*, or *None*).
+  - **Diagnostic Logging**: Opt-in rotating log (`%LOCALAPPDATA%\rusty-tidal-rpc\diagnostics.log`) plus an always-active in-memory ringbuffer and panic hook.
 - **Persistent Settings & Safe Single-Instance Guard**:
-  - Stored cleanly under `HKCU\Software\tidal-rpc-rust` (with one-time fallback read from legacy `HKCU\Software\tidal-discord-rpc`).
-  - Per-user autostart via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`TidalRpcRust`).
-  - Single-instance lock via `Local\tidal-rpc-rust-single-instance` released only after Discord presence and cache flush complete.
+  - Stored cleanly under `HKCU\Software\rusty-tidal-rpc` (with automatic fallback read from legacy `HKCU\Software\tidal-rpc-rust` and `HKCU\Software\tidal-discord-rpc`).
+  - Per-user autostart via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`RustyTidalRpc`).
+  - Single-instance lock via `Local\rusty-tidal-rpc-single-instance` released only after Discord presence and cache flush complete.
 
 ---
 
@@ -37,14 +37,14 @@ A lightweight, native Win32 & Direct2D Discord Rich Presence tray utility for th
 - Discord Desktop Client
 
 ### Pre-built Release
-Download `tidal-rpc-rust-windows-x64.exe` (and `tidal-rpc-rust-windows-x64.exe.sha256`) from the [Releases](https://github.com/NiiV3AU/tidal-rpc-rust/releases) page. No installer or external runtime DLLs required.
+Download `rusty-tidal-rpc-windows-x64.exe` (and `rusty-tidal-rpc-windows-x64.exe.sha256`) from the [Releases](https://github.com/NiiV3AU/rusty-tidal-rpc/releases) page. No installer or external runtime DLLs required.
 
 Verify binary integrity and build provenance:
 ```powershell
-Get-FileHash .\tidal-rpc-rust-windows-x64.exe -Algorithm SHA256
-Get-Content .\tidal-rpc-rust-windows-x64.exe.sha256
+Get-FileHash .\rusty-tidal-rpc-windows-x64.exe -Algorithm SHA256
+Get-Content .\rusty-tidal-rpc-windows-x64.exe.sha256
 # Optional (with GitHub CLI):
-gh attestation verify .\tidal-rpc-rust-windows-x64.exe --repo NiiV3AU/tidal-rpc-rust
+gh attestation verify .\rusty-tidal-rpc-windows-x64.exe --repo NiiV3AU/rusty-tidal-rpc
 ```
 
 > **Windows SmartScreen Note**: Release binaries are currently unsigned (no commercial EV/Authenticode certificate). Windows Defender SmartScreen may display a prompt on first launch; verify the SHA-256 hash and GitHub build provenance attestation above before clicking *More info -> Run anyway*, or build from source.
@@ -53,10 +53,10 @@ gh attestation verify .\tidal-rpc-rust-windows-x64.exe --repo NiiV3AU/tidal-rpc-
 Requires Rust `1.88+` (MSRV `1.88`) and the Windows SDK (`rc.exe` is required for `--release` resource embedding):
 
 ```powershell
-git clone https://github.com/NiiV3AU/tidal-rpc-rust.git
-cd tidal-rpc-rust
+git clone https://github.com/NiiV3AU/rusty-tidal-rpc.git
+cd rusty-tidal-rpc
 cargo build --release --locked
-.\target\release\tidal-rpc-rust.exe
+.\target\release\rusty-tidal-rpc.exe
 ```
 
 Left-click the tray icon to open the settings flyout, or right-click for quick actions (*Open Settings*, *Discord Presence*, *Start with Windows*, *Quit*).
@@ -66,14 +66,14 @@ Left-click the tray icon to open the settings flyout, or right-click for quick a
 ## Configuration
 
 ### Custom Discord Application ID (Optional)
-Out of the box, `tidal-rpc-rust` works zero-config using the built-in TIDAL Discord Application ID (`584458858731405315`).
+Out of the box, `rusty-tidal-rpc` works zero-config using the built-in TIDAL Discord Application ID (`584458858731405315`).
 For custom branding/assets in Discord Developer Portal (`tidal`, `play`, `pause`), you can either:
 1. Enter your numeric Discord Application ID directly in the **Discord App ID** input field inside the flyout (`17–20` digits; leave blank to revert to the built-in ID), or
 2. Override it for a launch via environment variable when no flyout override is saved:
 
 ```powershell
 $env:TIDAL_RPC_DISCORD_APP_ID = "your_application_id"
-.\tidal-rpc-rust.exe
+.\rusty-tidal-rpc.exe
 ```
 
 ---

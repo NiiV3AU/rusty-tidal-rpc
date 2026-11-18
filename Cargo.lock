@@ -63,6 +63,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty-tidal-rpc"
+version = "3.0.0"
+dependencies = [
+ "anyhow",
+ "lru",
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-future",
+ "windows-numerics",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -114,19 +127,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "tidal-rpc-rust"
-version = "3.0.0"
-dependencies = [
- "anyhow",
- "lru",
- "serde",
- "serde_json",
- "windows",
- "windows-future",
- "windows-numerics",
 ]
 
 [[package]]

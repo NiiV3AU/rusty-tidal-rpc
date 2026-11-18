@@ -14,12 +14,12 @@ BEGIN
         BLOCK "040904B0"
         BEGIN
             VALUE "CompanyName", "NiiV3AU"
-            VALUE "FileDescription", "Accurate TIDAL playback status for Discord Rich Presence"
+            VALUE "FileDescription", "Rusty TIDAL RPC: Accurate TIDAL playback status for Discord Rich Presence"
             VALUE "FileVersion", "3.0.0.0"
-            VALUE "InternalName", "tidal-rpc-rust"
-            VALUE "LegalCopyright", "Copyright (c) 2019 Stavros Avramidis, 2026 Kaiddd, 2026 NiiV3AU"
-            VALUE "OriginalFilename", "tidal-rpc-rust.exe"
-            VALUE "ProductName", "TIDAL RPC (Rust)"
+            VALUE "InternalName", "rusty-tidal-rpc"
+            VALUE "LegalCopyright", "2026 NiiV3AU, 2026 Kaiddd, 2019 Stavros Avramidis"
+            VALUE "OriginalFilename", "rusty-tidal-rpc.exe"
+            VALUE "ProductName", "Rusty TIDAL RPC"
             VALUE "ProductVersion", "3.0.0.0"
         END
     END

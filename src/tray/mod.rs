@@ -51,8 +51,8 @@ const LOGO_TRAY_LIGHT_TASKBAR_SVG: &str = include_str!("../../assets/logo-tray-l
 const TRAY_ICON_SIZE: i32 = 32;
 const TRAY_ICON_ID: u32 = 1;
 const WM_APP_TRAY_ICON: u32 = WM_APP + 10;
-const TRAY_HOST_WINDOW_CLASS: PCWSTR = w!("TidalRpcRustTrayHost");
-const TRAY_HOST_WINDOW_TITLE: PCWSTR = w!("TidalRpcRustTrayHost");
+const TRAY_HOST_WINDOW_CLASS: PCWSTR = w!("RustyTidalRpcTrayHost");
+const TRAY_HOST_WINDOW_TITLE: PCWSTR = w!("RustyTidalRpcTrayHost");
 
 const MENU_CMD_OPEN_SETTINGS: u16 = 1;
 const MENU_CMD_TOGGLE_PRESENCE: u16 = 2;
@@ -677,9 +677,11 @@ mod tests {
         let rgba = render_tray_rgba(false).expect("render dark tray svg");
         assert_eq!(get_pixel(&rgba, 11, 11), [255, 255, 255, 255]);
         assert_eq!(get_pixel(&rgba, 21, 11), [255, 255, 255, 255]);
-        assert_eq!(get_pixel(&rgba, 11, 21), [255, 255, 255, 255]);
-        assert_eq!(get_pixel(&rgba, 21, 21), [255, 255, 255, 255]);
-        assert_eq!(get_pixel(&rgba, 16, 16), [0, 0, 0, 0]);
+        assert_eq!(get_pixel(&rgba, 11, 19), [255, 255, 255, 255]);
+        assert_eq!(get_pixel(&rgba, 21, 19), [255, 255, 255, 255]);
+        assert_eq!(get_pixel(&rgba, 16, 14), [0, 0, 0, 0]);
+        assert_eq!(get_pixel(&rgba, 11, 7), [0, 0, 0, 0]);
+        assert_eq!(get_pixel(&rgba, 21, 7), [0, 0, 0, 0]);
         assert_eq!(get_pixel(&rgba, 0, 0), [0, 0, 0, 0]);
     }
 
@@ -688,9 +690,11 @@ mod tests {
         let rgba = render_tray_rgba(true).expect("render light tray svg");
         assert_eq!(get_pixel(&rgba, 11, 11), [16, 15, 13, 255]);
         assert_eq!(get_pixel(&rgba, 21, 11), [16, 15, 13, 255]);
-        assert_eq!(get_pixel(&rgba, 11, 21), [16, 15, 13, 255]);
-        assert_eq!(get_pixel(&rgba, 21, 21), [16, 15, 13, 255]);
-        assert_eq!(get_pixel(&rgba, 16, 16), [0, 0, 0, 0]);
+        assert_eq!(get_pixel(&rgba, 11, 19), [16, 15, 13, 255]);
+        assert_eq!(get_pixel(&rgba, 21, 19), [16, 15, 13, 255]);
+        assert_eq!(get_pixel(&rgba, 16, 14), [0, 0, 0, 0]);
+        assert_eq!(get_pixel(&rgba, 11, 7), [0, 0, 0, 0]);
+        assert_eq!(get_pixel(&rgba, 21, 7), [0, 0, 0, 0]);
         assert_eq!(get_pixel(&rgba, 0, 0), [0, 0, 0, 0]);
     }
 
@@ -799,10 +803,10 @@ mod tests {
 
     #[test]
     fn encode_tooltip_utf16_truncates_safely_at_nul_boundary() {
-        let ascii = "TIDAL RPC (Rust)";
+        let ascii = "Rusty TIDAL RPC";
         let encoded = encode_tooltip_utf16(ascii);
-        assert_eq!(encoded[16], 0);
-        assert_eq!(String::from_utf16_lossy(&encoded[..16]), ascii);
+        assert_eq!(encoded[15], 0);
+        assert_eq!(String::from_utf16_lossy(&encoded[..15]), ascii);
 
         let mut boundary_surrogates = "a".repeat(126);
         boundary_surrogates.push('🎵');

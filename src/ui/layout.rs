@@ -33,9 +33,9 @@ pub(crate) const ROW_HEIGHT: f32 = 24.0;
 pub(crate) const ROW_PRESENCE_TOP: f32 = 144.0;
 pub(crate) const ROW_AUTOSTART_TOP: f32 = 172.0;
 pub(crate) const ROW_PAUSE_BEHAVIOR_TOP: f32 = 200.0;
-pub(crate) const ROW_LISTEN_BUTTON_TOP: f32 = 228.0;
-pub(crate) const ROW_TIMESTAMPS_TOP: f32 = 256.0;
-pub(crate) const ROW_STATUS_DISPLAY_TOP: f32 = 284.0;
+pub(crate) const ROW_STATUS_DISPLAY_TOP: f32 = 228.0;
+pub(crate) const ROW_TRACK_LINKS_TOP: f32 = 256.0;
+pub(crate) const ROW_TIMESTAMPS_TOP: f32 = 284.0;
 pub(crate) const ROW_COUNTRY_INPUT_TOP: f32 = 312.0;
 pub(crate) const ROW_DISCORD_APP_ID_TOP: f32 = 340.0;
 pub(crate) const ROW_DIAGNOSTICS_TOP: f32 = 368.0;
@@ -52,7 +52,6 @@ pub(crate) const COUNTRY_INPUT_LEFT: f32 = 238.0;
 pub(crate) const CYCLE_BADGE_LEFT: f32 = 194.0;
 pub(crate) const CONTROL_RIGHT: f32 = 334.0;
 
-pub(crate) const DROPDOWN_OPTION_COUNT: usize = 3;
 pub(crate) const DROPDOWN_OPTION_HEIGHT: f32 = 24.0;
 pub(crate) const DROPDOWN_PADDING_Y: f32 = 4.0;
 pub(crate) const DROPDOWN_GAP_Y: f32 = 3.0;
@@ -60,6 +59,7 @@ pub(crate) const DROPDOWN_GAP_Y: f32 = 3.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DropdownKind {
     PauseBehavior,
+    TrackLinks,
     StatusDisplay,
 }
 
@@ -67,6 +67,7 @@ impl DropdownKind {
     pub(crate) const fn row_top(self) -> f32 {
         match self {
             Self::PauseBehavior => ROW_PAUSE_BEHAVIOR_TOP,
+            Self::TrackLinks => ROW_TRACK_LINKS_TOP,
             Self::StatusDisplay => ROW_STATUS_DISPLAY_TOP,
         }
     }
@@ -74,7 +75,15 @@ impl DropdownKind {
     pub(crate) const fn trigger_control(self) -> ControlId {
         match self {
             Self::PauseBehavior => ControlId::DropdownPauseBehavior,
+            Self::TrackLinks => ControlId::DropdownTrackLinks,
             Self::StatusDisplay => ControlId::DropdownStatusDisplay,
+        }
+    }
+
+    pub(crate) const fn option_count(self) -> usize {
+        match self {
+            Self::PauseBehavior | Self::StatusDisplay => 3,
+            Self::TrackLinks => 4,
         }
     }
 }
@@ -93,7 +102,7 @@ pub(crate) fn dropdown_menu_rect(kind: DropdownKind, item_count: usize) -> (f32,
 }
 
 pub(crate) fn dropdown_option_rect(kind: DropdownKind, index: usize) -> (f32, f32, f32, f32) {
-    let (left, menu_top, right, _) = dropdown_menu_rect(kind, DROPDOWN_OPTION_COUNT);
+    let (left, menu_top, right, _) = dropdown_menu_rect(kind, kind.option_count());
     let top = (index as f32).mul_add(DROPDOWN_OPTION_HEIGHT, menu_top + DROPDOWN_PADDING_Y);
     (left, top, right, top + DROPDOWN_OPTION_HEIGHT)
 }
@@ -118,7 +127,7 @@ pub(crate) enum ControlId {
     TogglePresence,
     ToggleAutostart,
     DropdownPauseBehavior,
-    ToggleListenButton,
+    DropdownTrackLinks,
     ToggleTimestamps,
     DropdownStatusDisplay,
     CountryInput,
@@ -136,9 +145,9 @@ pub(crate) const FOCUSABLE_CONTROLS: [ControlId; 18] = [
     ControlId::TogglePresence,
     ControlId::ToggleAutostart,
     ControlId::DropdownPauseBehavior,
-    ControlId::ToggleListenButton,
-    ControlId::ToggleTimestamps,
     ControlId::DropdownStatusDisplay,
+    ControlId::DropdownTrackLinks,
+    ControlId::ToggleTimestamps,
     ControlId::CountryInput,
     ControlId::DiscordAppIdInput,
     ControlId::ToggleDiagnostics,
@@ -178,16 +187,18 @@ pub(crate) enum CursorKind {
     Arrow,
     Hand,
     IBeam,
+    NotAllowed,
 }
 
 pub(crate) const fn cursor_kind_for_control(control: Option<ControlId>) -> CursorKind {
     match control {
         Some(ControlId::CountryInput | ControlId::DiscordAppIdInput) => CursorKind::IBeam,
+        Some(ControlId::ProviderUp(0) | ControlId::ProviderDown(2)) => CursorKind::NotAllowed,
         Some(
             ControlId::TogglePresence
             | ControlId::ToggleAutostart
             | ControlId::DropdownPauseBehavior
-            | ControlId::ToggleListenButton
+            | ControlId::DropdownTrackLinks
             | ControlId::ToggleTimestamps
             | ControlId::DropdownStatusDisplay
             | ControlId::ToggleDiagnostics
@@ -203,14 +214,14 @@ pub(crate) const fn cursor_kind_for_control(control: Option<ControlId>) -> Curso
 
 pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> Option<ControlId> {
     if let Some(kind) = open_dropdown {
-        let (left, top, right, bottom) = dropdown_menu_rect(kind, DROPDOWN_OPTION_COUNT);
+        let option_count = kind.option_count();
+        let (left, top, right, bottom) = dropdown_menu_rect(kind, option_count);
         if (left..=right).contains(&x) && (top..=bottom).contains(&y) {
             let items_top = top + DROPDOWN_PADDING_Y;
-            let items_bottom =
-                (DROPDOWN_OPTION_COUNT as f32).mul_add(DROPDOWN_OPTION_HEIGHT, items_top);
+            let items_bottom = (option_count as f32).mul_add(DROPDOWN_OPTION_HEIGHT, items_top);
             if y >= items_top && y < items_bottom {
                 let idx = ((y - items_top) / DROPDOWN_OPTION_HEIGHT).floor() as usize;
-                if idx < DROPDOWN_OPTION_COUNT {
+                if idx < option_count {
                     return Some(ControlId::DropdownOption(kind, idx));
                 }
             }
@@ -231,9 +242,6 @@ pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> O
         if (ROW_AUTOSTART_TOP..=ROW_AUTOSTART_TOP + ROW_HEIGHT).contains(&y) {
             return Some(ControlId::ToggleAutostart);
         }
-        if (ROW_LISTEN_BUTTON_TOP..=ROW_LISTEN_BUTTON_TOP + ROW_HEIGHT).contains(&y) {
-            return Some(ControlId::ToggleListenButton);
-        }
         if (ROW_TIMESTAMPS_TOP..=ROW_TIMESTAMPS_TOP + ROW_HEIGHT).contains(&y) {
             return Some(ControlId::ToggleTimestamps);
         }
@@ -245,6 +253,9 @@ pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> O
     if (CYCLE_BADGE_LEFT..=CONTROL_RIGHT).contains(&x) {
         if (ROW_PAUSE_BEHAVIOR_TOP..=ROW_PAUSE_BEHAVIOR_TOP + ROW_HEIGHT).contains(&y) {
             return Some(ControlId::DropdownPauseBehavior);
+        }
+        if (ROW_TRACK_LINKS_TOP..=ROW_TRACK_LINKS_TOP + ROW_HEIGHT).contains(&y) {
+            return Some(ControlId::DropdownTrackLinks);
         }
         if (ROW_STATUS_DISPLAY_TOP..=ROW_STATUS_DISPLAY_TOP + ROW_HEIGHT).contains(&y) {
             return Some(ControlId::DropdownStatusDisplay);
@@ -267,10 +278,10 @@ pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> O
         let row_top = (idx as f32).mul_add(PROVIDERS_ROW_STRIDE, PROVIDERS_ROW_START_Y);
         let row_bottom = row_top + ROW_HEIGHT;
         if (row_top..=row_bottom).contains(&y) {
-            if idx > 0 && (236.0..=258.0).contains(&x) {
+            if (236.0..=258.0).contains(&x) {
                 return Some(ControlId::ProviderUp(idx));
             }
-            if idx < 2 && (262.0..=284.0).contains(&x) {
+            if (262.0..=284.0).contains(&x) {
                 return Some(ControlId::ProviderDown(idx));
             }
             if (296.0..=336.0).contains(&x) {
@@ -293,13 +304,13 @@ pub(crate) const fn tooltip_for_control(control: Option<ControlId>) -> &'static 
         }
         Some(ControlId::TogglePresence) => "Enables or disables Discord Rich Presence sharing.",
         Some(ControlId::ToggleAutostart) => {
-            "Starts TIDAL RPC (Rust) automatically on Windows logon."
+            "Starts Rusty TIDAL RPC automatically on Windows logon."
         }
         Some(ControlId::DropdownPauseBehavior) => {
             "Opens pause handling options: Keep Paused, Clear (5m), or Clear Now."
         }
-        Some(ControlId::ToggleListenButton) => {
-            "Shows or hides the 'Listen on TIDAL' button in Discord."
+        Some(ControlId::DropdownTrackLinks) => {
+            "Opens TIDAL link options: Button + Links, Button Only, Links Only, or None."
         }
         Some(ControlId::ToggleTimestamps) => "Shows or hides track progress timestamps in Discord.",
         Some(ControlId::DropdownStatusDisplay) => {
@@ -312,9 +323,11 @@ pub(crate) const fn tooltip_for_control(control: Option<ControlId>) -> &'static 
             "Custom Discord Application ID (17-20 digits) or empty for Default."
         }
         Some(ControlId::ToggleDiagnostics) => {
-            "Writes diagnostic logs to %LOCALAPPDATA%\\tidal-rpc-rust."
+            "Writes diagnostic logs to %LOCALAPPDATA%\\rusty-tidal-rpc."
         }
+        Some(ControlId::ProviderUp(0)) => "#1 is already at the highest priority.",
         Some(ControlId::ProviderUp(_)) => "Increases provider lookup priority.",
+        Some(ControlId::ProviderDown(2)) => "#3 is already at the lowest priority.",
         Some(ControlId::ProviderDown(_)) => "Decreases provider lookup priority.",
         Some(ControlId::ProviderToggle(_)) => "Enables or disables this artwork metadata provider.",
         Some(ControlId::DropdownOption(DropdownKind::PauseBehavior, 0)) => {
@@ -326,6 +339,18 @@ pub(crate) const fn tooltip_for_control(control: Option<ControlId>) -> &'static 
         Some(ControlId::DropdownOption(DropdownKind::PauseBehavior, _)) => {
             "Clear Discord presence immediately whenever TIDAL pauses."
         }
+        Some(ControlId::DropdownOption(DropdownKind::TrackLinks, 0)) => {
+            "Show 'Listen on TIDAL' button (visible to others) & link title + cover."
+        }
+        Some(ControlId::DropdownOption(DropdownKind::TrackLinks, 1)) => {
+            "Show 'Listen on TIDAL' button only (hidden on your own profile by Discord)."
+        }
+        Some(ControlId::DropdownOption(DropdownKind::TrackLinks, 2)) => {
+            "Link song title & album cover to TIDAL without showing a button."
+        }
+        Some(ControlId::DropdownOption(DropdownKind::TrackLinks, _)) => {
+            "Do not add a 'Listen on TIDAL' button or clickable track links in Discord."
+        }
         Some(ControlId::DropdownOption(DropdownKind::StatusDisplay, 0)) => {
             "Show the song title in Discord's \"Listening to ...\" status line."
         }
@@ -335,7 +360,7 @@ pub(crate) const fn tooltip_for_control(control: Option<ControlId>) -> &'static 
         Some(ControlId::DropdownOption(DropdownKind::StatusDisplay, _)) => {
             "Show \"TIDAL\" in Discord's \"Listening to ...\" status line."
         }
-        Some(ControlId::QuitButton) => "Quits TIDAL RPC (Rust) and disconnects from Discord.",
+        Some(ControlId::QuitButton) => "Quits Rusty TIDAL RPC and disconnects from Discord.",
         None => "Hover any setting or press Tab • Esc or click outside to close",
     }
 }
@@ -423,16 +448,16 @@ mod tests {
             Some(ControlId::DropdownPauseBehavior)
         );
         assert_eq!(
-            hit_test(300.0, 240.0, None),
-            Some(ControlId::ToggleListenButton)
-        );
-        assert_eq!(
-            hit_test(300.0, 268.0, None),
-            Some(ControlId::ToggleTimestamps)
-        );
-        assert_eq!(
-            hit_test(270.0, 296.0, None),
+            hit_test(270.0, 240.0, None),
             Some(ControlId::DropdownStatusDisplay)
+        );
+        assert_eq!(
+            hit_test(270.0, 268.0, None),
+            Some(ControlId::DropdownTrackLinks)
+        );
+        assert_eq!(
+            hit_test(300.0, 296.0, None),
+            Some(ControlId::ToggleTimestamps)
         );
         assert_eq!(hit_test(280.0, 324.0, None), Some(ControlId::CountryInput));
         assert_eq!(
@@ -448,7 +473,7 @@ mod tests {
             Some(ControlId::ToggleDiagnostics)
         );
 
-        assert_eq!(hit_test(247.0, 436.0, None), None);
+        assert_eq!(hit_test(247.0, 436.0, None), Some(ControlId::ProviderUp(0)));
         assert_eq!(
             hit_test(273.0, 436.0, None),
             Some(ControlId::ProviderDown(0))
@@ -469,7 +494,10 @@ mod tests {
         );
 
         assert_eq!(hit_test(247.0, 496.0, None), Some(ControlId::ProviderUp(2)));
-        assert_eq!(hit_test(273.0, 496.0, None), None);
+        assert_eq!(
+            hit_test(273.0, 496.0, None),
+            Some(ControlId::ProviderDown(2))
+        );
         assert_eq!(
             hit_test(300.0, 496.0, None),
             Some(ControlId::ProviderToggle(2))
@@ -506,6 +534,13 @@ mod tests {
         assert_eq!(
             hit_test(260.0, 212.0, open),
             Some(ControlId::DropdownPauseBehavior)
+        );
+
+        let open_links = Some(DropdownKind::TrackLinks);
+        let (_, link_opt3_top, _, _) = dropdown_option_rect(DropdownKind::TrackLinks, 3);
+        assert_eq!(
+            hit_test(260.0, link_opt3_top + 10.0, open_links),
+            Some(ControlId::DropdownOption(DropdownKind::TrackLinks, 3))
         );
     }
 
@@ -657,6 +692,10 @@ mod tests {
             CursorKind::Hand
         );
         assert_eq!(
+            cursor_kind_for_control(Some(ControlId::DropdownTrackLinks)),
+            CursorKind::Hand
+        );
+        assert_eq!(
             cursor_kind_for_control(Some(ControlId::DropdownOption(
                 DropdownKind::PauseBehavior,
                 1
@@ -669,6 +708,22 @@ mod tests {
         );
         assert_eq!(
             cursor_kind_for_control(Some(ControlId::ToggleDiagnostics)),
+            CursorKind::Hand
+        );
+        assert_eq!(
+            cursor_kind_for_control(Some(ControlId::ProviderUp(0))),
+            CursorKind::NotAllowed
+        );
+        assert_eq!(
+            cursor_kind_for_control(Some(ControlId::ProviderDown(2))),
+            CursorKind::NotAllowed
+        );
+        assert_eq!(
+            cursor_kind_for_control(Some(ControlId::ProviderUp(1))),
+            CursorKind::Hand
+        );
+        assert_eq!(
+            cursor_kind_for_control(Some(ControlId::ProviderDown(0))),
             CursorKind::Hand
         );
         assert_eq!(
@@ -692,6 +747,22 @@ mod tests {
         assert_eq!(
             next_focus_control(Some(ControlId::StatusCapsule), true),
             ControlId::QuitButton
+        );
+        assert_eq!(
+            next_focus_control(Some(ControlId::DropdownPauseBehavior), false),
+            ControlId::DropdownStatusDisplay
+        );
+        assert_eq!(
+            next_focus_control(Some(ControlId::DropdownStatusDisplay), false),
+            ControlId::DropdownTrackLinks
+        );
+        assert_eq!(
+            next_focus_control(Some(ControlId::DropdownTrackLinks), false),
+            ControlId::ToggleTimestamps
+        );
+        assert_eq!(
+            next_focus_control(Some(ControlId::ToggleTimestamps), false),
+            ControlId::CountryInput
         );
         assert_eq!(
             next_focus_control(Some(ControlId::CountryInput), false),

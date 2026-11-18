@@ -1,11 +1,11 @@
 [package]
-name = "tidal-rpc-rust"
+name = "rusty-tidal-rpc"
 version = "3.0.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Accurate TIDAL playback status for Discord Rich Presence"
 license = "MIT"
-repository = "https://github.com/NiiV3AU/tidal-rpc-rust"
+repository = "https://github.com/NiiV3AU/rusty-tidal-rpc"
 keywords = ["tidal", "discord", "rpc", "music", "presence"]
 categories = ["multimedia"]
 

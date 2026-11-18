@@ -42,7 +42,7 @@ static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn next_nonce() -> String {
     let seq = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("tidal-rpc-{}-{seq}", std::process::id())
+    format!("rusty-tidal-rpc-{}-{seq}", std::process::id())
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -51,6 +51,8 @@ pub(crate) struct Activity<'a> {
     state: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     details: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details_url: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timestamps: Option<Timestamps>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -68,6 +70,7 @@ impl<'a> Activity<'a> {
         Self {
             state: None,
             details: None,
+            details_url: None,
             timestamps: None,
             assets: None,
             buttons: None,
@@ -91,6 +94,11 @@ impl<'a> Activity<'a> {
 
     pub(crate) fn details<S: Into<Cow<'a, str>>>(mut self, details: S) -> Self {
         self.details = Some(details.into());
+        self
+    }
+
+    pub(crate) fn details_url<S: Into<Cow<'a, str>>>(mut self, details_url: S) -> Self {
+        self.details_url = Some(details_url.into());
         self
     }
 
@@ -149,6 +157,8 @@ pub(crate) struct Assets<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     large_text: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    large_url: Option<Cow<'a, str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     small_image: Option<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     small_text: Option<Cow<'a, str>>,
@@ -159,6 +169,7 @@ impl<'a> Assets<'a> {
         Self {
             large_image: None,
             large_text: None,
+            large_url: None,
             small_image: None,
             small_text: None,
         }
@@ -171,6 +182,11 @@ impl<'a> Assets<'a> {
 
     pub(crate) fn large_text<S: Into<Cow<'a, str>>>(mut self, large_text: S) -> Self {
         self.large_text = Some(large_text.into());
+        self
+    }
+
+    pub(crate) fn large_url<S: Into<Cow<'a, str>>>(mut self, large_url: S) -> Self {
+        self.large_url = Some(large_url.into());
         self
     }
 
@@ -638,15 +654,21 @@ mod tests {
             .activity_type(ActivityType::Listening)
             .status_display_type(StatusDisplayType::Details)
             .details("Get Lucky")
+            .details_url("https://tidal.com/browse/track/1")
             .state("Daft Punk • Playing")
             .timestamps(Timestamps::new().start(1000).end(5000))
-            .assets(Assets::new().large_image("https://example.com/cover.jpg"))
+            .assets(
+                Assets::new()
+                    .large_image("https://example.com/cover.jpg")
+                    .large_url("https://tidal.com/browse/track/1"),
+            )
             .buttons(vec![Button::new("Listen on TIDAL", "https://tidal.com/1")]);
 
         let json = serde_json::to_value(&activity).expect("serialize");
         assert_eq!(json["type"], 2);
         assert_eq!(json["status_display_type"], 2);
         assert_eq!(json["details"], "Get Lucky");
+        assert_eq!(json["details_url"], "https://tidal.com/browse/track/1");
         assert_eq!(json["state"], "Daft Punk • Playing");
         assert_eq!(json["timestamps"]["start"], 1000);
         assert_eq!(json["timestamps"]["end"], 5000);
@@ -654,9 +676,17 @@ mod tests {
             json["assets"]["large_image"],
             "https://example.com/cover.jpg"
         );
+        assert_eq!(
+            json["assets"]["large_url"],
+            "https://tidal.com/browse/track/1"
+        );
         assert!(json["assets"].get("small_image").is_none());
         assert_eq!(json["buttons"][0]["label"], "Listen on TIDAL");
         assert_eq!(json["buttons"][0]["url"], "https://tidal.com/1");
+
+        let minimal = serde_json::to_value(Activity::new().details("Song")).expect("serialize");
+        assert!(minimal.get("details_url").is_none());
+        assert!(minimal.get("buttons").is_none());
     }
 
     #[test]
@@ -685,7 +715,7 @@ mod tests {
     #[test]
     fn overlapped_named_pipe_roundtrip_connects_publishes_and_clears() {
         let pipe_name = format!(
-            r"\\.\pipe\tidal-rpc-rust-ipc-test-{}-{}",
+            r"\\.\pipe\rusty-tidal-rpc-ipc-test-{}-{}",
             std::process::id(),
             NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
         );
@@ -775,7 +805,7 @@ mod tests {
     #[test]
     fn overlapped_read_times_out_cleanly_when_server_is_silent() {
         let pipe_name = format!(
-            r"\\.\pipe\tidal-rpc-rust-timeout-test-{}-{}",
+            r"\\.\pipe\rusty-tidal-rpc-timeout-test-{}-{}",
             std::process::id(),
             NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
         );

@@ -103,6 +103,7 @@ fn main() -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
     let initial_config = config::load_config();
     diagnostics::set_file_logging_enabled(initial_config.diagnostic_logging);
+    log_startup(&initial_config);
     let status_snapshot = Arc::new(RwLock::new(UiStatusSnapshot::default()));
 
     let (event_tx, event_rx) = channel::<AppEvent>();
@@ -187,6 +188,7 @@ fn main() -> Result<()> {
         initial_tray_status,
     );
 
+    diagnostics::log_info("app", "Shutting down.");
     running.store(false, Ordering::SeqCst);
     let _ = event_tx.send(AppEvent::Shutdown);
     drop(event_tx);
@@ -196,6 +198,25 @@ fn main() -> Result<()> {
     let _ = worker.join();
     drop(instance);
     Ok(())
+}
+
+fn log_startup(config: &config::AppConfig) {
+    let providers: Vec<&str> = config
+        .enabled_providers()
+        .into_iter()
+        .map(config::ArtworkProvider::short_badge)
+        .collect();
+    diagnostics::log_info(
+        "app",
+        &format!(
+            "Started {APP_DISPLAY_NAME} v{} (presence={}, country={}, custom_app_id={}, providers=[{}])",
+            env!("CARGO_PKG_VERSION"),
+            config.presence_enabled,
+            config.custom_country_code.as_deref().unwrap_or("auto"),
+            config.discord_app_id.is_some(),
+            providers.join(", "),
+        ),
+    );
 }
 
 fn run_message_loop(

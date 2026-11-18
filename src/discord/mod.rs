@@ -10,13 +10,17 @@ pub(crate) use snapshot::PresenceSnapshot;
 
 use crate::{
     config::{AppConfig, PauseBehavior, StatusDisplayMode},
-    model::{PlaybackState, Track, TrackKey, is_valid_artwork_url, is_valid_track_url},
+    model::{
+        PlaybackState, Track, TrackKey, is_valid_artwork_url, is_valid_field_url,
+        is_valid_track_url,
+    },
     platform::{branding::DEFAULT_DISCORD_APP_ID, diagnostics},
 };
 
 const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
 const MIN_PUBLISH_INTERVAL: Duration = Duration::from_millis(1_500);
 const SEEK_DRIFT_THRESHOLD_MS: u64 = 2_000;
+const MAX_FIELD_URL_LEN: usize = 256;
 const MAX_BUTTON_URL_LEN: usize = 512;
 
 pub(crate) struct DiscordPresence {
@@ -30,6 +34,7 @@ pub(crate) struct DiscordPresence {
     last_ipc_publish: Option<Instant>,
     last_published_track_key: Option<TrackKey>,
     deferred_publish_deadline: Option<Instant>,
+    last_connect_error_logged: Option<String>,
 }
 
 impl DiscordPresence {
@@ -45,6 +50,7 @@ impl DiscordPresence {
             last_ipc_publish: None,
             last_published_track_key: None,
             deferred_publish_deadline: None,
+            last_connect_error_logged: None,
         }
     }
 
@@ -180,11 +186,15 @@ impl DiscordPresence {
     }
 
     pub(crate) fn clear(&mut self) {
-        if self.connected && self.last_snapshot.is_some() && self.client.clear_activity().is_err() {
+        let had_active = self.last_snapshot.is_some();
+        if self.connected && had_active && self.client.clear_activity().is_err() {
             self.connected = false;
             self.client.close();
         }
         self.reset_state();
+        if had_active {
+            diagnostics::log_info("discord", "Cleared Discord activity");
+        }
     }
 
     fn sync_app_id(&mut self, config: &AppConfig) {
@@ -205,6 +215,7 @@ impl DiscordPresence {
         self.connected = false;
         self.reset_state();
         self.last_ipc_publish = None;
+        self.last_connect_error_logged = None;
         self.client = DiscordIpcClient::new(&effective_app_id);
         self.active_app_id = effective_app_id;
     }
@@ -241,9 +252,23 @@ impl DiscordPresence {
         match self.client.connect() {
             Ok(()) => {
                 self.connected = true;
+                self.last_connect_error_logged = None;
+                let app_kind = if self.active_app_id == self.default_app_id {
+                    "default app ID"
+                } else {
+                    "custom app ID"
+                };
+                diagnostics::log_info("discord", &format!("Connected to Discord IPC ({app_kind})"));
                 true
             }
-            Err(_) => false,
+            Err(err) => {
+                let msg = err.to_string();
+                if self.last_connect_error_logged.as_deref() != Some(msg.as_str()) {
+                    diagnostics::log_warn("discord", &format!("Discord IPC connect failed: {msg}"));
+                    self.last_connect_error_logged = Some(msg);
+                }
+                false
+            }
         }
     }
 }
@@ -254,13 +279,25 @@ impl Drop for DiscordPresence {
     }
 }
 
-pub(crate) fn resolve_listen_url(track: &Track) -> Option<String> {
+fn resolve_url_with_limit(
+    track: &Track,
+    validator: fn(&str) -> bool,
+    max_len: usize,
+) -> Option<String> {
     track
         .listen_url
         .as_deref()
-        .filter(|url| is_valid_track_url(url))
+        .filter(|url| validator(url))
         .map(str::to_owned)
-        .or_else(|| build_tidal_search_url(&track.title, &track.artist))
+        .or_else(|| build_tidal_search_url_with_limit(&track.title, &track.artist, max_len))
+}
+
+pub(crate) fn resolve_listen_url(track: &Track) -> Option<String> {
+    resolve_url_with_limit(track, is_valid_track_url, MAX_BUTTON_URL_LEN)
+}
+
+pub(crate) fn resolve_metadata_link_url(track: &Track) -> Option<String> {
+    resolve_url_with_limit(track, is_valid_field_url, MAX_FIELD_URL_LEN)
 }
 
 fn uses_custom_assets(config: &AppConfig) -> bool {
@@ -294,7 +331,11 @@ fn build_timestamps(
     )
 }
 
-fn build_assets<'a>(track: &'a Track, config: &AppConfig) -> Option<Assets<'a>> {
+fn build_assets<'a>(
+    track: &'a Track,
+    config: &AppConfig,
+    metadata_url: Option<String>,
+) -> Option<Assets<'a>> {
     let artwork_url = track
         .artwork_url
         .as_deref()
@@ -317,6 +358,10 @@ fn build_assets<'a>(track: &'a Track, config: &AppConfig) -> Option<Assets<'a>> 
     let mut assets = Assets::new()
         .large_image(large_image)
         .large_text(truncate(hover_label, 128));
+
+    if let Some(url) = metadata_url {
+        assets = assets.large_url(url);
+    }
 
     if custom_assets {
         let (small_key, small_label) = match track.state {
@@ -351,11 +396,20 @@ fn build_activity<'a>(
         StatusDisplayMode::AppName => StatusDisplayType::Name,
     };
 
+    let metadata_url = config
+        .link_track_metadata
+        .then(|| resolve_metadata_link_url(track))
+        .flatten();
+
     let mut activity = Activity::new()
         .activity_type(ActivityType::Listening)
         .status_display_type(status_type)
         .details(truncate(&track.title, 128))
         .state(truncate(&state, 128));
+
+    if let Some(url) = metadata_url.as_ref() {
+        activity = activity.details_url(url.clone());
+    }
 
     if config.show_listen_button
         && let Some(tidal_url) = resolve_listen_url(track)
@@ -369,7 +423,7 @@ fn build_activity<'a>(
         activity = activity.timestamps(timestamps);
     }
 
-    if let Some(assets) = build_assets(track, config) {
+    if let Some(assets) = build_assets(track, config, metadata_url) {
         activity = activity.assets(assets);
     }
 
@@ -411,15 +465,18 @@ fn push_percent_encoded_bytes(output: &mut String, bytes: &[u8]) {
     }
 }
 
-fn build_tidal_search_url(title: &str, artist: &str) -> Option<String> {
+fn build_tidal_search_url_with_limit(title: &str, artist: &str, max_len: usize) -> Option<String> {
     const PREFIX: &str = "https://tidal.com/search?q=";
+    if max_len <= PREFIX.len() {
+        return None;
+    }
     let raw = format!("{title} {artist}");
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    let mut url = String::with_capacity(MAX_BUTTON_URL_LEN.min(PREFIX.len() + trimmed.len() * 3));
+    let mut url = String::with_capacity(max_len.min(PREFIX.len() + trimmed.len() * 3));
     url.push_str(PREFIX);
     let mut utf8_buf = [0u8; 4];
     for ch in trimmed.chars() {
@@ -428,13 +485,18 @@ fn build_tidal_search_url(title: &str, artist: &str) -> Option<String> {
             .iter()
             .map(|&byte| if is_unreserved_uri_byte(byte) { 1 } else { 3 })
             .sum();
-        if url.len() + encoded_len > MAX_BUTTON_URL_LEN {
+        if url.len() + encoded_len > max_len {
             break;
         }
         push_percent_encoded_bytes(&mut url, bytes);
     }
 
-    (url.len() > PREFIX.len() && url.len() <= MAX_BUTTON_URL_LEN).then_some(url)
+    (url.len() > PREFIX.len() && url.len() <= max_len).then_some(url)
+}
+
+#[cfg(test)]
+fn build_tidal_search_url(title: &str, artist: &str) -> Option<String> {
+    build_tidal_search_url_with_limit(title, artist, MAX_BUTTON_URL_LEN)
 }
 
 #[cfg(test)]
@@ -714,29 +776,43 @@ mod tests {
         let mut track = sample_track("Song", "Artist");
         let default_cfg = AppConfig::default();
 
-        assert!(build_assets(&track, &default_cfg).is_none());
+        assert!(build_assets(&track, &default_cfg, None).is_none());
 
         let legacy_explicit_cfg = AppConfig {
             discord_app_id: Some(DEFAULT_DISCORD_APP_ID.into()),
             ..AppConfig::default()
         };
-        assert!(build_assets(&track, &legacy_explicit_cfg).is_none());
+        assert!(build_assets(&track, &legacy_explicit_cfg, None).is_none());
 
         track.artwork_url = Some("https://resources.tidal.com/images/cover.jpg".into());
-        let default_art = build_assets(&track, &default_cfg).expect("artwork assets present");
+        let default_art = build_assets(&track, &default_cfg, None).expect("artwork assets present");
         let default_art_json = serde_json::to_value(&default_art).expect("assets serialize");
         assert_eq!(
             default_art_json["large_image"],
             "https://resources.tidal.com/images/cover.jpg"
         );
+        assert!(default_art_json.get("large_url").is_none());
         assert!(default_art_json.get("small_image").is_none());
+
+        let linked_art = build_assets(
+            &track,
+            &default_cfg,
+            Some("https://tidal.com/browse/track/42".into()),
+        )
+        .expect("linked artwork assets present");
+        let linked_art_json = serde_json::to_value(&linked_art).expect("assets serialize");
+        assert_eq!(
+            linked_art_json["large_url"],
+            "https://tidal.com/browse/track/42"
+        );
 
         let custom_cfg = AppConfig {
             discord_app_id: Some("123456789012345678".into()),
             ..AppConfig::default()
         };
         track.artwork_url = None;
-        let custom_fallback = build_assets(&track, &custom_cfg).expect("custom fallback assets");
+        let custom_fallback =
+            build_assets(&track, &custom_cfg, None).expect("custom fallback assets");
         let custom_fallback_json =
             serde_json::to_value(&custom_fallback).expect("assets serialize");
         assert_eq!(custom_fallback_json["large_image"], "tidal");
@@ -745,7 +821,7 @@ mod tests {
 
         track.artwork_url = Some("https://resources.tidal.com/images/cover.jpg".into());
         track.state = PlaybackState::Paused;
-        let custom_paused = build_assets(&track, &custom_cfg).expect("custom paused assets");
+        let custom_paused = build_assets(&track, &custom_cfg, None).expect("custom paused assets");
         let custom_paused_json = serde_json::to_value(&custom_paused).expect("assets serialize");
         assert_eq!(
             custom_paused_json["large_image"],
@@ -753,6 +829,85 @@ mod tests {
         );
         assert_eq!(custom_paused_json["small_image"], "pause");
         assert_eq!(custom_paused_json["small_text"], "Paused");
+    }
+
+    #[test]
+    fn build_activity_respects_all_track_link_modes() {
+        use crate::config::TrackLinkMode;
+
+        let mut track = sample_track("Get Lucky", "Daft Punk");
+        track.artwork_url = Some("https://resources.tidal.com/images/cover.jpg".into());
+        track.listen_url = Some("https://tidal.com/browse/track/251380837".into());
+
+        let build_json = |mode: TrackLinkMode, trk: &Track| {
+            let mut cfg = AppConfig::default();
+            cfg.set_track_link_mode(mode);
+            let activity = build_activity(trk, &cfg, 1_000_000, 10_000, Some(990_000));
+            serde_json::to_value(&activity).expect("activity serializes")
+        };
+
+        let both = build_json(TrackLinkMode::ButtonAndLinks, &track);
+        assert_eq!(both["buttons"][0]["label"], "Listen on TIDAL");
+        assert_eq!(
+            both["buttons"][0]["url"],
+            "https://tidal.com/browse/track/251380837"
+        );
+        assert_eq!(
+            both["details_url"],
+            "https://tidal.com/browse/track/251380837"
+        );
+        assert_eq!(
+            both["assets"]["large_url"],
+            "https://tidal.com/browse/track/251380837"
+        );
+
+        let button_only = build_json(TrackLinkMode::ButtonOnly, &track);
+        assert_eq!(button_only["buttons"][0]["label"], "Listen on TIDAL");
+        assert!(button_only.get("details_url").is_none());
+        assert!(button_only["assets"].get("large_url").is_none());
+
+        let links_only = build_json(TrackLinkMode::LinksOnly, &track);
+        assert!(links_only.get("buttons").is_none());
+        assert_eq!(
+            links_only["details_url"],
+            "https://tidal.com/browse/track/251380837"
+        );
+        assert_eq!(
+            links_only["assets"]["large_url"],
+            "https://tidal.com/browse/track/251380837"
+        );
+
+        let none = build_json(TrackLinkMode::None, &track);
+        assert!(none.get("buttons").is_none());
+        assert!(none.get("details_url").is_none());
+        assert!(none["assets"].get("large_url").is_none());
+
+        // When no artwork exists (and default app ID is used), LinksOnly still sets details_url without creating empty assets.
+        let mut no_art = sample_track("Get Lucky", "Daft Punk");
+        no_art.listen_url = Some("https://tidal.com/browse/track/251380837".into());
+        let links_no_art = build_json(TrackLinkMode::LinksOnly, &no_art);
+        assert_eq!(
+            links_no_art["details_url"],
+            "https://tidal.com/browse/track/251380837"
+        );
+        assert!(links_no_art.get("assets").is_none());
+    }
+
+    #[test]
+    fn metadata_link_url_caps_search_and_field_url_to_256_bytes() {
+        let mut track = sample_track(&"日本語タイトル🎵".repeat(40), "Artist");
+        track.listen_url = Some(format!(
+            "https://tidal.com/browse/track/{}",
+            "1".repeat(300)
+        ));
+
+        let button_url = resolve_listen_url(&track).expect("button url within 512");
+        assert!(button_url.len() > MAX_FIELD_URL_LEN);
+        assert!(button_url.len() <= MAX_BUTTON_URL_LEN);
+
+        let field_url = resolve_metadata_link_url(&track).expect("field url falls back to search");
+        assert!(field_url.starts_with("https://tidal.com/search?q="));
+        assert!(field_url.len() <= MAX_FIELD_URL_LEN);
     }
 
     #[test]

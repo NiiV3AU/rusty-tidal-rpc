@@ -119,6 +119,51 @@ impl StatusDisplayMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) enum TrackLinkMode {
+    ButtonAndLinks,
+    #[default]
+    ButtonOnly,
+    LinksOnly,
+    None,
+}
+
+impl TrackLinkMode {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::ButtonAndLinks,
+        Self::ButtonOnly,
+        Self::LinksOnly,
+        Self::None,
+    ];
+
+    pub(crate) const fn from_flags(show_listen_button: bool, link_track_metadata: bool) -> Self {
+        match (show_listen_button, link_track_metadata) {
+            (true, true) => Self::ButtonAndLinks,
+            (true, false) => Self::ButtonOnly,
+            (false, true) => Self::LinksOnly,
+            (false, false) => Self::None,
+        }
+    }
+
+    pub(crate) const fn flags(self) -> (bool, bool) {
+        match self {
+            Self::ButtonAndLinks => (true, true),
+            Self::ButtonOnly => (true, false),
+            Self::LinksOnly => (false, true),
+            Self::None => (false, false),
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::ButtonAndLinks => "Button + Links",
+            Self::ButtonOnly => "Button Only",
+            Self::LinksOnly => "Links Only",
+            Self::None => "None",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -132,6 +177,7 @@ pub(crate) struct AppConfig {
     pub(crate) pause_behavior: PauseBehavior,
     pub(crate) status_display: StatusDisplayMode,
     pub(crate) show_listen_button: bool,
+    pub(crate) link_track_metadata: bool,
     pub(crate) show_timestamps: bool,
     pub(crate) discord_app_id: Option<String>,
     pub(crate) diagnostic_logging: bool,
@@ -159,6 +205,7 @@ impl Default for AppConfig {
             pause_behavior: PauseBehavior::ShowPausedTimestamp,
             status_display: StatusDisplayMode::TrackTitle,
             show_listen_button: true,
+            link_track_metadata: false,
             show_timestamps: true,
             discord_app_id: None,
             diagnostic_logging: false,
@@ -222,6 +269,14 @@ impl AppConfig {
         if idx_a < 3 && idx_b < 3 {
             self.artwork_providers.swap(idx_a, idx_b);
         }
+    }
+
+    pub(crate) const fn track_link_mode(&self) -> TrackLinkMode {
+        TrackLinkMode::from_flags(self.show_listen_button, self.link_track_metadata)
+    }
+
+    pub(crate) const fn set_track_link_mode(&mut self, mode: TrackLinkMode) {
+        (self.show_listen_button, self.link_track_metadata) = mode.flags();
     }
 }
 
@@ -299,6 +354,27 @@ mod tests {
         assert_eq!(parsed, AppConfig::default());
         assert!(parsed.show_timestamps);
         assert!(parsed.presence_enabled);
+        assert!(parsed.show_listen_button);
+        assert!(!parsed.link_track_metadata);
+        assert_eq!(parsed.track_link_mode(), TrackLinkMode::ButtonOnly);
+
+        let legacy_off: AppConfig =
+            serde_json::from_str(r#"{"show_listen_button":false}"#).expect("legacy json parses");
+        assert_eq!(legacy_off.track_link_mode(), TrackLinkMode::None);
+    }
+
+    #[test]
+    fn track_link_mode_roundtrips_all_variants() {
+        let mut cfg = AppConfig::default();
+        for mode in TrackLinkMode::ALL {
+            cfg.set_track_link_mode(mode);
+            assert_eq!(cfg.track_link_mode(), mode);
+        }
+        assert_eq!(TrackLinkMode::ALL.len(), 4);
+        assert_eq!(TrackLinkMode::ButtonAndLinks.label(), "Button + Links");
+        assert_eq!(TrackLinkMode::ButtonOnly.label(), "Button Only");
+        assert_eq!(TrackLinkMode::LinksOnly.label(), "Links Only");
+        assert_eq!(TrackLinkMode::None.label(), "None");
     }
 
     #[test]

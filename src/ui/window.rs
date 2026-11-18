@@ -20,7 +20,8 @@ use windows::{
             DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory},
             Dwm::{
                 DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
-                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+                DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+                DwmSetWindowAttribute,
             },
             Gdi::{
                 BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST,
@@ -41,16 +42,16 @@ use windows::{
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
                 DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HCURSOR, HICON,
-                HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IsWindowVisible, KillTimer,
-                LoadCursorW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW, PostQuitMessage,
-                RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IsWindowVisible,
+                KillTimer, LoadCursorW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW,
+                PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
                 SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
                 ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY,
-                WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-                WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST, WM_QUERYENDSESSION,
-                WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_TIMER, WM_WTSSESSION_CHANGE,
-                WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-                WTS_SESSION_UNLOCK,
+                WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST,
+                WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_TIMER,
+                WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_UNLOCK,
             },
         },
     },
@@ -58,7 +59,7 @@ use windows::{
 };
 
 use crate::{
-    config::{self, AppConfig, PauseBehavior, StatusDisplayMode},
+    config::{self, AppConfig, PauseBehavior, StatusDisplayMode, TrackLinkMode},
     model::{AppEvent, PlaybackState, UiNotifier, UiStatusSnapshot},
     platform::{
         branding::{FLYOUT_WINDOW_CLASS, FLYOUT_WINDOW_TITLE},
@@ -66,9 +67,9 @@ use crate::{
     },
     ui::{
         layout::{
-            ControlId, CursorKind, DROPDOWN_OPTION_COUNT, DropdownKind, HEIGHT, WIDTH,
-            compute_clamped_dpi_rect, compute_flyout_position, cursor_kind_for_control, hit_test,
-            is_point_in_tray_rect, next_focus_control,
+            ControlId, CursorKind, DropdownKind, HEIGHT, WIDTH, compute_clamped_dpi_rect,
+            compute_flyout_position, cursor_kind_for_control, hit_test, is_point_in_tray_rect,
+            next_focus_control,
         },
         state::{
             CountryInputStateMachine, DiscordAppIdInputState, FlyoutState, ShowFlyoutAt,
@@ -85,7 +86,7 @@ pub(crate) const D2DERR_RECREATE_TARGET_CODE: i32 = 0x8899_000C_u32 as i32;
 pub(crate) const TIMER_ID_ANIM: usize = 1001;
 const TIMER_ID_CURSOR: usize = 1002;
 const TIMER_ID_PROGRESS: usize = 1003;
-const PROGRESS_TICK_MS: u32 = 250;
+const PROGRESS_TICK_MS: u32 = 50;
 
 static TRAY_RECT: OnceLock<Mutex<(i32, i32, i32, i32)>> = OnceLock::new();
 
@@ -143,6 +144,7 @@ impl FlyoutState {
             CursorKind::Arrow => self.cursor_arrow,
             CursorKind::Hand => self.cursor_hand,
             CursorKind::IBeam => self.cursor_ibeam,
+            CursorKind::NotAllowed => self.cursor_not_allowed,
         }
     }
 
@@ -277,6 +279,10 @@ impl FlyoutState {
                 PauseBehavior::ClearAfterDelay(_) => 1,
                 PauseBehavior::ClearOnPause => 2,
             },
+            DropdownKind::TrackLinks => TrackLinkMode::ALL
+                .iter()
+                .position(|&mode| mode == self.config.track_link_mode())
+                .unwrap_or(1),
             DropdownKind::StatusDisplay => StatusDisplayMode::ALL
                 .iter()
                 .position(|&mode| mode == self.config.status_display)
@@ -284,23 +290,44 @@ impl FlyoutState {
         }
     }
 
-    fn toggle_dropdown(&mut self, kind: DropdownKind) {
+    const fn dropdown_kind_for_trigger(control: ControlId) -> Option<DropdownKind> {
+        match control {
+            ControlId::DropdownPauseBehavior => Some(DropdownKind::PauseBehavior),
+            ControlId::DropdownTrackLinks => Some(DropdownKind::TrackLinks),
+            ControlId::DropdownStatusDisplay => Some(DropdownKind::StatusDisplay),
+            _ => None,
+        }
+    }
+
+    fn toggle_dropdown(&mut self, kind: DropdownKind, keyboard_focus: bool) {
         if self.open_dropdown == Some(kind) {
             self.open_dropdown = None;
+            if keyboard_focus {
+                self.focused_control = Some(kind.trigger_control());
+            }
         } else {
             self.open_dropdown = Some(kind);
             self.dropdown_highlighted = self.selected_dropdown_index(kind);
-            self.focused_control = Some(kind.trigger_control());
+            if keyboard_focus {
+                self.focused_control = Some(kind.trigger_control());
+            } else {
+                self.focused_control = None;
+            }
         }
         self.invalidate();
     }
 
-    fn select_dropdown_option(&mut self, kind: DropdownKind, index: usize) {
+    fn select_dropdown_option(&mut self, kind: DropdownKind, index: usize, keyboard_focus: bool) {
         match kind {
             DropdownKind::PauseBehavior => {
                 let variants = PauseBehavior::variants(self.config.pause_behavior);
                 if let Some(&chosen) = variants.get(index) {
                     self.config.pause_behavior = chosen;
+                }
+            }
+            DropdownKind::TrackLinks => {
+                if let Some(&chosen) = TrackLinkMode::ALL.get(index) {
+                    self.config.set_track_link_mode(chosen);
                 }
             }
             DropdownKind::StatusDisplay => {
@@ -311,8 +338,18 @@ impl FlyoutState {
         }
         self.open_dropdown = None;
         self.hovered_control = Some(kind.trigger_control());
-        self.focused_control = Some(kind.trigger_control());
+        self.focused_control = keyboard_focus.then(|| kind.trigger_control());
         self.save_and_broadcast_config(Some(kind.trigger_control()));
+    }
+
+    const fn active_text_input_control(&self) -> Option<ControlId> {
+        if self.country_state.focused {
+            Some(ControlId::CountryInput)
+        } else if self.discord_app_id_state.focused {
+            Some(ControlId::DiscordAppIdInput)
+        } else {
+            None
+        }
     }
 
     fn reset_state_on_hide(&mut self) {
@@ -320,6 +357,7 @@ impl FlyoutState {
         self.open_dropdown = None;
         self.dropdown_highlighted = 0;
         self.hovered_control = None;
+        self.pressed_control = None;
         self.focused_control = None;
         self.last_error_notice = None;
         self.last_error_control = None;
@@ -329,8 +367,8 @@ impl FlyoutState {
         }
     }
 
-    fn focus_text_input(&mut self, control: ControlId) -> bool {
-        self.focused_control = Some(control);
+    fn focus_text_input(&mut self, control: ControlId, keyboard_focus: bool) -> bool {
+        self.focused_control = keyboard_focus.then_some(control);
         let already_editing = match control {
             ControlId::CountryInput => {
                 if self.discord_app_id_state.focused {
@@ -359,10 +397,14 @@ impl FlyoutState {
         }
     }
 
-    fn activate_control(&mut self, control: ControlId) -> Option<WindowAction> {
+    fn activate_control(
+        &mut self,
+        control: ControlId,
+        from_keyboard: bool,
+    ) -> Option<WindowAction> {
         match control {
             ControlId::CountryInput | ControlId::DiscordAppIdInput => {
-                let focus_window = self.focus_text_input(control);
+                let focus_window = self.focus_text_input(control, from_keyboard);
                 return Some(WindowAction {
                     lresult: Some(LRESULT(0)),
                     focus_window,
@@ -398,13 +440,10 @@ impl FlyoutState {
                 self.invalidate();
             }
             ControlId::DropdownPauseBehavior => {
-                self.toggle_dropdown(DropdownKind::PauseBehavior);
+                self.toggle_dropdown(DropdownKind::PauseBehavior, from_keyboard);
             }
-            ControlId::ToggleListenButton => {
-                self.config.show_listen_button = !self.config.show_listen_button;
-                self.anims.listen_btn.toggle(self.config.show_listen_button);
-                self.start_animation_timer();
-                self.save_and_broadcast_config(Some(control));
+            ControlId::DropdownTrackLinks => {
+                self.toggle_dropdown(DropdownKind::TrackLinks, from_keyboard);
             }
             ControlId::ToggleTimestamps => {
                 self.config.show_timestamps = !self.config.show_timestamps;
@@ -413,10 +452,10 @@ impl FlyoutState {
                 self.save_and_broadcast_config(Some(control));
             }
             ControlId::DropdownStatusDisplay => {
-                self.toggle_dropdown(DropdownKind::StatusDisplay);
+                self.toggle_dropdown(DropdownKind::StatusDisplay, from_keyboard);
             }
             ControlId::DropdownOption(kind, idx) => {
-                self.select_dropdown_option(kind, idx);
+                self.select_dropdown_option(kind, idx, from_keyboard);
             }
             ControlId::ToggleDiagnostics => {
                 self.config.diagnostic_logging = !self.config.diagnostic_logging;
@@ -559,7 +598,7 @@ impl FlyoutState {
                     let on_tray = unsafe { GetCursorPos(&raw mut cursor).is_ok() }
                         && is_point_in_tray_rect(cursor.x, cursor.y, get_tray_rect());
                     self.suppressed_tray_reopen_until =
-                        on_tray.then(|| Instant::now() + Duration::from_millis(1_000));
+                        on_tray.then(|| Instant::now() + Duration::from_millis(250));
                     return WindowAction {
                         lresult: Some(LRESULT(0)),
                         hide_window: true,
@@ -598,6 +637,7 @@ impl FlyoutState {
                 self.open_dropdown = None;
                 self.dropdown_highlighted = 0;
                 self.hovered_control = None;
+                self.pressed_control = None;
                 self.focused_control = None;
                 self.last_error_notice = None;
                 self.last_error_control = None;
@@ -608,6 +648,7 @@ impl FlyoutState {
                 self.anims
                     .sync_immediate(&self.config, self.autostart_enabled);
                 let _ = self.event_tx.send(AppEvent::MediaChanged);
+                self.sync_progress_timer(true);
 
                 let (tray_x, tray_y, tray_w, tray_h) = get_tray_rect();
                 let pt = POINT {
@@ -752,12 +793,7 @@ impl FlyoutState {
                 WindowAction::default()
             }
             WM_MOUSEMOVE => {
-                let dpi = unsafe { GetDpiForWindow(hwnd) };
-                let dpi = if dpi == 0 { 96 } else { dpi };
-                let scale = dpi as f32 / 96.0;
-                let dip_x = f32::from((lparam.0 & 0xFFFF) as i16) / scale;
-                let dip_y = f32::from(((lparam.0 >> 16) & 0xFFFF) as i16) / scale;
-
+                let (dip_x, dip_y) = dip_coords_from_lparam(hwnd, lparam);
                 let new_hover = hit_test(dip_x, dip_y, self.open_dropdown);
                 let need_repaint = if let Some(ControlId::DropdownOption(kind, idx)) = new_hover
                     && self.open_dropdown == Some(kind)
@@ -794,8 +830,9 @@ impl FlyoutState {
                 }
             }
             WM_MOUSELEAVE => {
-                if self.hovered_control.is_some() {
-                    self.hovered_control = None;
+                let had_state =
+                    self.hovered_control.take().is_some() || self.pressed_control.take().is_some();
+                if had_state {
                     unsafe {
                         let _ = SetCursor(Some(self.cursor_arrow));
                     }
@@ -807,33 +844,33 @@ impl FlyoutState {
                 }
             }
             WM_LBUTTONDOWN => {
-                let dpi = unsafe { GetDpiForWindow(hwnd) };
-                let dpi = if dpi == 0 { 96 } else { dpi };
-                let scale = dpi as f32 / 96.0;
-                let dip_x = f32::from((lparam.0 & 0xFFFF) as i16) / scale;
-                let dip_y = f32::from(((lparam.0 >> 16) & 0xFFFF) as i16) / scale;
-
+                let (dip_x, dip_y) = dip_coords_from_lparam(hwnd, lparam);
                 let clicked = hit_test(dip_x, dip_y, self.open_dropdown);
+                let prev_pressed = self.pressed_control;
+                self.pressed_control = clicked;
+                self.hovered_control = clicked;
+
                 if let Some(open_kind) = self.open_dropdown {
-                    match clicked {
-                        Some(ControlId::DropdownOption(kind, idx)) if kind == open_kind => {
-                            self.select_dropdown_option(kind, idx);
-                        }
-                        Some(ControlId::DropdownPauseBehavior) => {
-                            self.toggle_dropdown(DropdownKind::PauseBehavior);
-                        }
-                        Some(ControlId::DropdownStatusDisplay) => {
-                            self.toggle_dropdown(DropdownKind::StatusDisplay);
-                        }
-                        _ => {
-                            self.open_dropdown = None;
-                            self.hovered_control = hit_test(dip_x, dip_y, None);
-                            let cursor = self.cursor_for_control(self.hovered_control);
-                            unsafe {
-                                let _ = SetCursor(Some(cursor));
-                            }
+                    self.focused_control = None;
+                    if let Some(ControlId::DropdownOption(kind, _)) = clicked
+                        && kind == open_kind
+                    {
+                        if prev_pressed != self.pressed_control {
                             self.invalidate();
                         }
+                    } else if let Some(trigger_kind) =
+                        clicked.and_then(Self::dropdown_kind_for_trigger)
+                    {
+                        self.toggle_dropdown(trigger_kind, false);
+                    } else {
+                        self.open_dropdown = None;
+                        self.hovered_control = hit_test(dip_x, dip_y, None);
+                        self.pressed_control = self.hovered_control;
+                        let cursor = self.cursor_for_control(self.hovered_control);
+                        unsafe {
+                            let _ = SetCursor(Some(cursor));
+                        }
+                        self.invalidate();
                     }
                     return WindowAction {
                         lresult: Some(LRESULT(0)),
@@ -845,11 +882,16 @@ impl FlyoutState {
                     clicked,
                     Some(ControlId::CountryInput | ControlId::DiscordAppIdInput)
                 ) {
+                    let cleared_tab_focus = self.focused_control.take().is_some();
                     if let Some(ctrl) = clicked
-                        && let Some(action) = self.activate_control(ctrl)
+                        && let Some(action) = self.activate_control(ctrl, false)
                     {
+                        if cleared_tab_focus || prev_pressed != self.pressed_control {
+                            self.invalidate();
+                        }
                         return action;
                     }
+                    self.invalidate();
                     return WindowAction {
                         lresult: Some(LRESULT(0)),
                         ..Default::default()
@@ -862,11 +904,39 @@ impl FlyoutState {
                     self.invalidate();
                 }
 
-                if let Some(ctrl) = clicked
-                    && let Some(action) = self.activate_control(ctrl)
-                {
-                    return action;
+                if let Some(ctrl) = clicked {
+                    if let Some(action) = self.activate_control(ctrl, false) {
+                        return action;
+                    }
+                    if prev_pressed != self.pressed_control {
+                        self.invalidate();
+                    }
+                } else if prev_pressed != self.pressed_control {
+                    self.invalidate();
                 }
+                WindowAction {
+                    lresult: Some(LRESULT(0)),
+                    ..Default::default()
+                }
+            }
+            WM_LBUTTONUP => {
+                let prev_pressed = self.pressed_control.take();
+                let (dip_x, dip_y) = dip_coords_from_lparam(hwnd, lparam);
+                let released_on = hit_test(dip_x, dip_y, self.open_dropdown);
+
+                if let Some(ControlId::DropdownOption(kind, idx)) = prev_pressed
+                    && self.open_dropdown == Some(kind)
+                {
+                    if released_on == Some(ControlId::DropdownOption(kind, idx)) {
+                        self.select_dropdown_option(kind, idx, false);
+                        self.hovered_control = hit_test(dip_x, dip_y, None);
+                    } else {
+                        self.invalidate();
+                    }
+                } else if prev_pressed.is_some() {
+                    self.invalidate();
+                }
+
                 WindowAction {
                     lresult: Some(LRESULT(0)),
                     ..Default::default()
@@ -908,10 +978,12 @@ impl FlyoutState {
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
                 if vk == VK_TAB.0 {
+                    let active_input = self.active_text_input_control();
+                    let current_focus = self.focused_control.or(active_input);
                     self.open_dropdown = None;
                     self.finalize_active_inputs();
                     let shift_down = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
-                    let next = next_focus_control(self.focused_control, shift_down);
+                    let next = next_focus_control(current_focus, shift_down);
                     self.focused_control = Some(next);
                     match next {
                         ControlId::CountryInput => {
@@ -991,9 +1063,9 @@ impl FlyoutState {
                 }
 
                 if let Some(open_kind) = self.open_dropdown {
+                    let option_count = open_kind.option_count();
                     if vk == VK_DOWN.0 {
-                        self.dropdown_highlighted =
-                            (self.dropdown_highlighted + 1) % DROPDOWN_OPTION_COUNT;
+                        self.dropdown_highlighted = (self.dropdown_highlighted + 1) % option_count;
                         self.invalidate();
                         return WindowAction {
                             lresult: Some(LRESULT(0)),
@@ -1002,8 +1074,7 @@ impl FlyoutState {
                     }
                     if vk == VK_UP.0 {
                         self.dropdown_highlighted =
-                            (self.dropdown_highlighted + DROPDOWN_OPTION_COUNT - 1)
-                                % DROPDOWN_OPTION_COUNT;
+                            (self.dropdown_highlighted + option_count - 1) % option_count;
                         self.invalidate();
                         return WindowAction {
                             lresult: Some(LRESULT(0)),
@@ -1013,7 +1084,7 @@ impl FlyoutState {
                     if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                         let is_repeat = (lparam.0 & (1 << 30)) != 0;
                         if !is_repeat {
-                            self.select_dropdown_option(open_kind, self.dropdown_highlighted);
+                            self.select_dropdown_option(open_kind, self.dropdown_highlighted, true);
                         }
                         return WindowAction {
                             lresult: Some(LRESULT(0)),
@@ -1025,24 +1096,13 @@ impl FlyoutState {
                 if vk == VK_DOWN.0
                     && !self.is_text_editing()
                     && let Some(focused) = self.focused_control
+                    && let Some(kind) = Self::dropdown_kind_for_trigger(focused)
                 {
-                    match focused {
-                        ControlId::DropdownPauseBehavior => {
-                            self.toggle_dropdown(DropdownKind::PauseBehavior);
-                            return WindowAction {
-                                lresult: Some(LRESULT(0)),
-                                ..Default::default()
-                            };
-                        }
-                        ControlId::DropdownStatusDisplay => {
-                            self.toggle_dropdown(DropdownKind::StatusDisplay);
-                            return WindowAction {
-                                lresult: Some(LRESULT(0)),
-                                ..Default::default()
-                            };
-                        }
-                        _ => {}
-                    }
+                    self.toggle_dropdown(kind, true);
+                    return WindowAction {
+                        lresult: Some(LRESULT(0)),
+                        ..Default::default()
+                    };
                 }
 
                 if vk == VK_RETURN.0 {
@@ -1070,7 +1130,7 @@ impl FlyoutState {
                         && !is_repeat
                         && let Some(ctrl) = self.focused_control
                     {
-                        if let Some(action) = self.activate_control(ctrl) {
+                        if let Some(action) = self.activate_control(ctrl, true) {
                             return action;
                         }
                         return WindowAction {
@@ -1109,7 +1169,7 @@ fn apply_window_action(
                     pos.y,
                     pos.w,
                     pos.h,
-                    SWP_SHOWWINDOW,
+                    SWP_NOACTIVATE,
                 );
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
@@ -1268,6 +1328,7 @@ impl FlyoutWindow {
         let cursor_arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
         let cursor_hand = unsafe { LoadCursorW(None, IDC_HAND).unwrap_or(cursor_arrow) };
         let cursor_ibeam = unsafe { LoadCursorW(None, IDC_IBEAM).unwrap_or(cursor_arrow) };
+        let cursor_not_allowed = unsafe { LoadCursorW(None, IDC_NO).unwrap_or(cursor_arrow) };
 
         let state = Box::new(RefCell::new(FlyoutState {
             hwnd: HWND::default(),
@@ -1282,6 +1343,7 @@ impl FlyoutWindow {
             event_tx,
             running,
             hovered_control: None,
+            pressed_control: None,
             focused_control: None,
             open_dropdown: None,
             dropdown_highlighted: 0,
@@ -1293,6 +1355,7 @@ impl FlyoutWindow {
             cursor_arrow,
             cursor_hand,
             cursor_ibeam,
+            cursor_not_allowed,
             suppressed_tray_reopen_until: None,
             last_error_notice: None,
             last_error_control: None,
@@ -1323,33 +1386,7 @@ impl FlyoutWindow {
             anyhow::bail!("failed to create flyout window");
         };
 
-        let dark_mode = BOOL(1);
-        let _ = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark_mode).cast(),
-                size_of_val(&dark_mode) as u32,
-            )
-        };
-        let corner = DWMWCP_ROUND;
-        let _ = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const corner).cast(),
-                size_of_val(&corner) as u32,
-            )
-        };
-        let backdrop = DWMSBT_MAINWINDOW;
-        let _ = unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_SYSTEMBACKDROP_TYPE,
-                (&raw const backdrop).cast(),
-                size_of_val(&backdrop) as u32,
-            )
-        };
+        apply_dwm_window_style(hwnd);
 
         Ok(Self { hwnd })
     }
@@ -1357,6 +1394,32 @@ impl FlyoutWindow {
     pub(crate) fn hwnd_raw(&self) -> isize {
         self.hwnd.0 as isize
     }
+}
+
+fn dip_coords_from_lparam(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if dpi == 0 { 96 } else { dpi };
+    let scale = dpi as f32 / 96.0;
+    let dip_x = f32::from((lparam.0 & 0xFFFF) as i16) / scale;
+    let dip_y = f32::from(((lparam.0 >> 16) & 0xFFFF) as i16) / scale;
+    (dip_x, dip_y)
+}
+
+fn apply_dwm_window_style(hwnd: HWND) {
+    fn set_attr<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: &T) {
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                (&raw const *value).cast(),
+                size_of_val(value) as u32,
+            )
+        };
+    }
+
+    set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL(1));
+    set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
+    set_attr(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &DWMSBT_MAINWINDOW);
 }
 
 impl Drop for FlyoutWindow {

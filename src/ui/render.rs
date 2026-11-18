@@ -23,7 +23,7 @@ use windows::{
 use windows_numerics::Vector2;
 
 use crate::{
-    config::{self, AppConfig, PauseBehavior, StatusDisplayMode},
+    config::{self, AppConfig, PauseBehavior, StatusDisplayMode, TrackLinkMode},
     model::{ArtworkStatus, DiscordConnectionState, PlaybackState, UiStatusSnapshot, unix_now_ms},
     platform::{diagnostics, region::system_country_code},
     ui::{
@@ -34,8 +34,8 @@ use crate::{
             GENERAL_TITLE_TOP, HEADER_CONTROL_RADIUS, HEIGHT, PROGRESS_BAR_BOTTOM,
             PROGRESS_BAR_TOP, PROVIDERS_ROW_START_Y, PROVIDERS_ROW_STRIDE, PROVIDERS_TITLE_TOP,
             ROW_AUTOSTART_TOP, ROW_COUNTRY_INPUT_TOP, ROW_DIAGNOSTICS_TOP, ROW_DISCORD_APP_ID_TOP,
-            ROW_HEIGHT, ROW_LISTEN_BUTTON_TOP, ROW_PAUSE_BEHAVIOR_TOP, ROW_PRESENCE_TOP,
-            ROW_STATUS_DISPLAY_TOP, ROW_TIMESTAMPS_TOP, STATUS_CAPSULE_BOTTOM, STATUS_CAPSULE_LEFT,
+            ROW_HEIGHT, ROW_PAUSE_BEHAVIOR_TOP, ROW_PRESENCE_TOP, ROW_STATUS_DISPLAY_TOP,
+            ROW_TIMESTAMPS_TOP, ROW_TRACK_LINKS_TOP, STATUS_CAPSULE_BOTTOM, STATUS_CAPSULE_LEFT,
             STATUS_CAPSULE_RIGHT, STATUS_CAPSULE_TOP, TRACK_SUBTITLE_BOTTOM, TRACK_SUBTITLE_TOP,
             TRACK_TITLE_BOTTOM, TRACK_TITLE_TOP, WIDTH, dropdown_menu_rect, dropdown_option_rect,
             tooltip_for_control,
@@ -56,8 +56,147 @@ struct PaintCtx<'a> {
     formats: &'a TextFormats,
     dwrite: &'a IDWriteFactory,
     hovered: Option<ControlId>,
+    pressed: Option<ControlId>,
     focused: Option<ControlId>,
     blink_visible: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlBorderStyle {
+    Idle,
+    Saved,
+    Hover,
+    Active,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlSurfaceStyle {
+    Idle,
+    Hover,
+    Active,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InteractionState {
+    hovered: bool,
+    pressed: bool,
+    focused: bool,
+}
+
+impl InteractionState {
+    fn for_control(ctx: &PaintCtx<'_>, control: ControlId) -> Self {
+        let hovered = ctx.hovered == Some(control);
+        let pressed = hovered && ctx.pressed == Some(control);
+        let focused = ctx.focused == Some(control);
+        Self {
+            hovered,
+            pressed,
+            focused,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InputContentState {
+    editing: bool,
+    is_empty: bool,
+    is_valid: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DropdownVisualState {
+    surface: ControlSurfaceStyle,
+    border: ControlBorderStyle,
+    show_focus_ring: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputVisualState {
+    surface: ControlSurfaceStyle,
+    border: ControlBorderStyle,
+    show_focus_ring: bool,
+    caret_is_focus_accent: bool,
+}
+
+const fn dropdown_visual_state(
+    is_open: bool,
+    interaction: InteractionState,
+) -> DropdownVisualState {
+    let surface = if interaction.pressed || (is_open && !interaction.focused) {
+        ControlSurfaceStyle::Active
+    } else if is_open || interaction.hovered {
+        ControlSurfaceStyle::Hover
+    } else {
+        ControlSurfaceStyle::Idle
+    };
+
+    let border = if interaction.pressed || is_open {
+        ControlBorderStyle::Active
+    } else if interaction.hovered {
+        ControlBorderStyle::Hover
+    } else {
+        ControlBorderStyle::Idle
+    };
+
+    DropdownVisualState {
+        surface,
+        border,
+        show_focus_ring: interaction.focused,
+    }
+}
+
+const fn input_visual_state(
+    content: InputContentState,
+    interaction: InteractionState,
+) -> InputVisualState {
+    let surface = if content.editing || interaction.pressed {
+        ControlSurfaceStyle::Active
+    } else if interaction.hovered {
+        ControlSurfaceStyle::Hover
+    } else {
+        ControlSurfaceStyle::Idle
+    };
+
+    let border = if content.editing {
+        if !content.is_empty && !content.is_valid {
+            ControlBorderStyle::Warning
+        } else {
+            ControlBorderStyle::Active
+        }
+    } else if !content.is_empty && !content.is_valid {
+        ControlBorderStyle::Error
+    } else if interaction.pressed {
+        ControlBorderStyle::Active
+    } else if interaction.hovered {
+        ControlBorderStyle::Hover
+    } else if !content.is_empty {
+        ControlBorderStyle::Saved
+    } else {
+        ControlBorderStyle::Idle
+    };
+
+    InputVisualState {
+        surface,
+        border,
+        show_focus_ring: interaction.focused,
+        caret_is_focus_accent: interaction.focused,
+    }
+}
+
+const fn control_border_brush(
+    resources: &RenderResources,
+    style: ControlBorderStyle,
+) -> &ID2D1SolidColorBrush {
+    match style {
+        ControlBorderStyle::Idle => &resources.brush_card_border,
+        ControlBorderStyle::Saved => &resources.brush_input_saved_border,
+        ControlBorderStyle::Hover => &resources.brush_control_hover_border,
+        ControlBorderStyle::Active => &resources.brush_control_active_border,
+        ControlBorderStyle::Warning => &resources.brush_amber,
+        ControlBorderStyle::Error => &resources.brush_red,
+    }
 }
 
 struct TextInputView<'a> {
@@ -66,7 +205,6 @@ struct TextInputView<'a> {
     label: PCWSTR,
     text: &'a str,
     placeholder: &'a str,
-    placeholder_muted: bool,
     editing: bool,
     is_valid: bool,
     control: ControlId,
@@ -253,17 +391,14 @@ fn draw_dropdown_row(
         right: CONTROL_RIGHT,
         bottom: row_top + ROW_HEIGHT - 1.0,
     };
-    let is_hovered = ctx.hovered == Some(control);
-    let badge_bg = if is_open || is_hovered {
-        &ctx.resources.brush_badge_hover
-    } else {
-        &ctx.resources.brush_badge_bg
+    let interaction = InteractionState::for_control(ctx, control);
+    let visual = dropdown_visual_state(is_open, interaction);
+    let badge_bg = match visual.surface {
+        ControlSurfaceStyle::Idle => &ctx.resources.brush_badge_bg,
+        ControlSurfaceStyle::Hover => &ctx.resources.brush_badge_hover,
+        ControlSurfaceStyle::Active => &ctx.resources.brush_badge_pressed,
     };
-    let border_brush = if is_open {
-        &ctx.resources.brush_input_focus
-    } else {
-        &ctx.resources.brush_card_border
-    };
+    let border_brush = control_border_brush(ctx.resources, visual.border);
     fill_rounded(ctx.target, badge_rect, 4.0, badge_bg);
     draw_rounded(ctx.target, badge_rect, 4.0, border_brush, 1.0);
     draw_text_str(
@@ -278,7 +413,7 @@ fn draw_dropdown_row(
         },
         &ctx.resources.brush_text_white,
     );
-    let chevron_brush = if is_open || is_hovered {
+    let chevron_brush = if is_open || interaction.hovered || interaction.pressed {
         &ctx.resources.brush_text_white
     } else {
         &ctx.resources.brush_text_muted
@@ -291,7 +426,7 @@ fn draw_dropdown_row(
         chevron_brush,
         &ctx.resources.stroke_style,
     );
-    if ctx.focused == Some(control) && !is_open {
+    if visual.show_focus_ring {
         draw_focus_ring(
             ctx.target,
             badge_rect,
@@ -307,29 +442,22 @@ fn draw_open_dropdown(
     config: &AppConfig,
     highlighted: usize,
 ) {
-    let options: [(String, bool); 3] = match kind {
-        DropdownKind::PauseBehavior => {
-            let variants = PauseBehavior::variants(config.pause_behavior);
-            [
-                (variants[0].label(), config.pause_behavior == variants[0]),
-                (variants[1].label(), config.pause_behavior == variants[1]),
-                (variants[2].label(), config.pause_behavior == variants[2]),
-            ]
+    let options: Vec<(String, bool)> = match kind {
+        DropdownKind::PauseBehavior => PauseBehavior::variants(config.pause_behavior)
+            .into_iter()
+            .map(|variant| (variant.label(), config.pause_behavior == variant))
+            .collect(),
+        DropdownKind::TrackLinks => {
+            let current = config.track_link_mode();
+            TrackLinkMode::ALL
+                .into_iter()
+                .map(|mode| (mode.label().to_owned(), current == mode))
+                .collect()
         }
-        DropdownKind::StatusDisplay => [
-            (
-                StatusDisplayMode::ALL[0].label().to_owned(),
-                config.status_display == StatusDisplayMode::ALL[0],
-            ),
-            (
-                StatusDisplayMode::ALL[1].label().to_owned(),
-                config.status_display == StatusDisplayMode::ALL[1],
-            ),
-            (
-                StatusDisplayMode::ALL[2].label().to_owned(),
-                config.status_display == StatusDisplayMode::ALL[2],
-            ),
-        ],
+        DropdownKind::StatusDisplay => StatusDisplayMode::ALL
+            .into_iter()
+            .map(|mode| (mode.label().to_owned(), config.status_display == mode))
+            .collect(),
     };
 
     let (left, top, right, bottom) = dropdown_menu_rect(kind, options.len());
@@ -362,49 +490,80 @@ fn draw_open_dropdown(
     );
 
     for (idx, (label, is_selected)) in options.iter().enumerate() {
-        let (opt_l, opt_t, opt_r, opt_b) = dropdown_option_rect(kind, idx);
-        let is_hovered = ctx.hovered == Some(ControlId::DropdownOption(kind, idx));
-        let is_highlighted = is_hovered || idx == highlighted;
-        if is_highlighted {
-            fill_rounded(
-                ctx.target,
-                D2D_RECT_F {
-                    left: opt_l + 4.0,
-                    top: opt_t + 1.0,
-                    right: opt_r - 4.0,
-                    bottom: opt_b - 1.0,
-                },
-                4.0,
-                &ctx.resources.brush_badge_hover,
-            );
-        }
-        if *is_selected {
-            fill_circle(
-                ctx.target,
-                opt_l + 12.0,
-                f32::midpoint(opt_t, opt_b),
-                2.2,
-                &ctx.resources.brush_turquoise,
-            );
-        }
-        let text_brush = if *is_selected || is_highlighted {
-            &ctx.resources.brush_text_white
-        } else {
-            &ctx.resources.brush_text_muted
+        draw_dropdown_option(ctx, kind, idx, label, *is_selected, idx == highlighted);
+    }
+}
+
+fn draw_dropdown_option(
+    ctx: &PaintCtx<'_>,
+    kind: DropdownKind,
+    idx: usize,
+    label: &str,
+    is_selected: bool,
+    keyboard_highlighted: bool,
+) {
+    let (opt_l, opt_t, opt_r, opt_b) = dropdown_option_rect(kind, idx);
+    let opt_interaction = InteractionState::for_control(ctx, ControlId::DropdownOption(kind, idx));
+    let is_keyboard_highlighted = keyboard_highlighted && !opt_interaction.hovered;
+    let is_highlighted =
+        opt_interaction.hovered || opt_interaction.pressed || is_keyboard_highlighted;
+    if is_highlighted {
+        let opt_rect = D2D_RECT_F {
+            left: opt_l + 4.0,
+            top: opt_t + 1.0,
+            right: opt_r - 4.0,
+            bottom: opt_b - 1.0,
         };
-        draw_text_str(
+        let opt_bg = if opt_interaction.pressed {
+            &ctx.resources.brush_badge_pressed
+        } else {
+            &ctx.resources.brush_badge_hover
+        };
+        fill_rounded(ctx.target, opt_rect, 4.0, opt_bg);
+        if opt_interaction.pressed {
+            draw_rounded(
+                ctx.target,
+                opt_rect,
+                4.0,
+                &ctx.resources.brush_control_active_border,
+                1.0,
+            );
+        } else if opt_interaction.hovered {
+            draw_rounded(
+                ctx.target,
+                opt_rect,
+                4.0,
+                &ctx.resources.brush_control_hover_border,
+                1.0,
+            );
+        }
+    }
+    if is_selected {
+        fill_circle(
             ctx.target,
-            label,
-            &ctx.formats.dropdown_item,
-            D2D_RECT_F {
-                left: opt_l + 20.0,
-                top: opt_t,
-                right: opt_r - 8.0,
-                bottom: opt_b,
-            },
-            text_brush,
+            opt_l + 12.0,
+            f32::midpoint(opt_t, opt_b),
+            2.2,
+            &ctx.resources.brush_turquoise,
         );
     }
+    let text_brush = if is_selected || is_highlighted {
+        &ctx.resources.brush_text_white
+    } else {
+        &ctx.resources.brush_text_muted
+    };
+    draw_text_str(
+        ctx.target,
+        label,
+        &ctx.formats.dropdown_item,
+        D2D_RECT_F {
+            left: opt_l + 20.0,
+            top: opt_t,
+            right: opt_r - 8.0,
+            bottom: opt_b,
+        },
+        text_brush,
+    );
 }
 
 fn draw_input_row(ctx: &PaintCtx<'_>, spec: &TextInputView<'_>) {
@@ -427,26 +586,24 @@ fn draw_input_row(ctx: &PaintCtx<'_>, spec: &TextInputView<'_>) {
         right: CONTROL_RIGHT,
         bottom: spec.row_top + ROW_HEIGHT - 1.0,
     };
-    fill_rounded(ctx.target, input_rect, 4.0, &ctx.resources.brush_input_bg);
-
-    let border_brush = if spec.editing {
-        if spec.text.is_empty() {
-            &ctx.resources.brush_input_focus
-        } else if spec.is_valid {
-            &ctx.resources.brush_turquoise
-        } else {
-            &ctx.resources.brush_amber
-        }
-    } else if spec.text.is_empty() {
-        &ctx.resources.brush_card_border
-    } else if spec.is_valid {
-        &ctx.resources.brush_turquoise
-    } else {
-        &ctx.resources.brush_red
+    let interaction = InteractionState::for_control(ctx, spec.control);
+    let content = InputContentState {
+        editing: spec.editing,
+        is_empty: spec.text.is_empty(),
+        is_valid: spec.is_valid,
     };
+    let visual = input_visual_state(content, interaction);
+    let input_bg = match visual.surface {
+        ControlSurfaceStyle::Idle => &ctx.resources.brush_input_bg,
+        ControlSurfaceStyle::Hover => &ctx.resources.brush_input_hover_bg,
+        ControlSurfaceStyle::Active => &ctx.resources.brush_input_active_bg,
+    };
+    fill_rounded(ctx.target, input_rect, 4.0, input_bg);
+
+    let border_brush = control_border_brush(ctx.resources, visual.border);
     draw_rounded(ctx.target, input_rect, 4.0, border_brush, 1.0);
 
-    if ctx.focused == Some(spec.control) && !spec.editing {
+    if visual.show_focus_ring {
         draw_focus_ring(
             ctx.target,
             input_rect,
@@ -467,28 +624,28 @@ fn draw_input_row(ctx: &PaintCtx<'_>, spec: &TextInputView<'_>) {
         }
         if ctx.blink_visible {
             let cursor_x = measure_caret_x(ctx.dwrite, &ctx.formats.input, spec.text, input_rect);
+            let caret_brush = if visual.caret_is_focus_accent {
+                &ctx.resources.brush_turquoise
+            } else {
+                &ctx.resources.brush_text_white
+            };
             unsafe {
                 ctx.target.DrawLine(
                     Vector2::new(cursor_x, spec.row_top + 6.0),
                     Vector2::new(cursor_x, spec.row_top + 18.0),
-                    &ctx.resources.brush_turquoise,
+                    caret_brush,
                     1.5,
                     Some(&ctx.resources.stroke_style),
                 );
             }
         }
     } else if spec.text.is_empty() {
-        let placeholder_brush = if spec.placeholder_muted {
-            &ctx.resources.brush_text_muted
-        } else {
-            &ctx.resources.brush_text_dim
-        };
         draw_text_str(
             ctx.target,
             spec.placeholder,
             &ctx.formats.input,
             input_rect,
-            placeholder_brush,
+            &ctx.resources.brush_text_placeholder,
         );
     } else {
         draw_text_str(
@@ -591,6 +748,7 @@ impl FlyoutState {
             formats: &self.formats,
             dwrite: &self.dwrite_factory,
             hovered: self.hovered_control,
+            pressed: self.pressed_control,
             focused: self.focused_control,
             blink_visible,
         };
@@ -650,38 +808,40 @@ impl FlyoutState {
 
         let logo_cx = f32::midpoint(logo_rect.left, logo_rect.right);
         let logo_cy = f32::midpoint(logo_rect.top, logo_rect.bottom);
+        let logo_top_y = logo_cy - 3.75;
+        let logo_bottom_y = logo_cy + 1.25;
+        fill_diamond(
+            &self.geometries.half_diamond,
+            target,
+            logo_cx - 2.5,
+            logo_top_y,
+            &resources.brush_text_white,
+        );
+        fill_diamond(
+            &self.geometries.half_diamond,
+            target,
+            logo_cx + 2.5,
+            logo_top_y,
+            &resources.brush_text_white,
+        );
         fill_diamond(
             &self.geometries.diamond,
             target,
             logo_cx - 2.5,
-            logo_cy - 2.5,
+            logo_bottom_y,
             &resources.brush_text_white,
         );
         fill_diamond(
             &self.geometries.diamond,
             target,
             logo_cx + 2.5,
-            logo_cy - 2.5,
-            &resources.brush_text_white,
-        );
-        fill_diamond(
-            &self.geometries.diamond,
-            target,
-            logo_cx - 2.5,
-            logo_cy + 2.5,
-            &resources.brush_text_white,
-        );
-        fill_diamond(
-            &self.geometries.diamond,
-            target,
-            logo_cx + 2.5,
-            logo_cy + 2.5,
+            logo_bottom_y,
             &resources.brush_text_white,
         );
 
         draw_text_wide(
             target,
-            w!("TIDAL RPC (Rust)"),
+            w!("Rusty TIDAL RPC"),
             &self.formats.header,
             D2D_RECT_F {
                 left: CARD_CONTENT_LEFT + 25.0,
@@ -935,20 +1095,6 @@ impl FlyoutState {
             ControlId::DropdownPauseBehavior,
             pause_open,
         );
-        draw_toggle_row(
-            &ctx,
-            ROW_LISTEN_BUTTON_TOP,
-            w!("\"Listen on TIDAL\" Button"),
-            ControlId::ToggleListenButton,
-            self.anims.listen_btn.current,
-        );
-        draw_toggle_row(
-            &ctx,
-            ROW_TIMESTAMPS_TOP,
-            w!("Track Timestamps"),
-            ControlId::ToggleTimestamps,
-            self.anims.timestamps.current,
-        );
         let display_open = self.open_dropdown == Some(DropdownKind::StatusDisplay);
         draw_dropdown_row(
             &ctx,
@@ -963,6 +1109,27 @@ impl FlyoutState {
             ControlId::DropdownStatusDisplay,
             display_open,
         );
+        let links_open = self.open_dropdown == Some(DropdownKind::TrackLinks);
+        draw_dropdown_row(
+            &ctx,
+            if links_open {
+                &self.geometries.chevron_up
+            } else {
+                &self.geometries.chevron_down
+            },
+            ROW_TRACK_LINKS_TOP,
+            w!("TIDAL Links"),
+            self.config.track_link_mode().label(),
+            ControlId::DropdownTrackLinks,
+            links_open,
+        );
+        draw_toggle_row(
+            &ctx,
+            ROW_TIMESTAMPS_TOP,
+            w!("Track Timestamps"),
+            ControlId::ToggleTimestamps,
+            self.anims.timestamps.current,
+        );
 
         let country_placeholder = format!("Auto ({})", system_country_code());
         draw_input_row(
@@ -973,7 +1140,6 @@ impl FlyoutState {
                 label: w!("Catalog Region (ISO)"),
                 text: &self.country_state.text,
                 placeholder: &country_placeholder,
-                placeholder_muted: false,
                 editing: self.country_state.focused,
                 is_valid: config::is_valid_country_code(&self.country_state.text),
                 control: ControlId::CountryInput,
@@ -987,7 +1153,6 @@ impl FlyoutState {
                 label: w!("Discord App ID"),
                 text: &self.discord_app_id_state.text,
                 placeholder: "Default (TIDAL)",
-                placeholder_muted: true,
                 editing: self.discord_app_id_state.focused,
                 is_valid: config::is_valid_discord_app_id(&self.discord_app_id_state.text),
                 control: ControlId::DiscordAppIdInput,
@@ -1386,5 +1551,190 @@ mod tests {
         );
         assert!(!is_err_other);
         assert!(other_tip.contains("Quits"));
+    }
+
+    #[test]
+    fn dropdown_visual_state_distinguishes_mouse_hover_click_from_tab_focus() {
+        let idle = dropdown_visual_state(false, InteractionState::default());
+        assert_eq!(
+            idle,
+            DropdownVisualState {
+                surface: ControlSurfaceStyle::Idle,
+                border: ControlBorderStyle::Idle,
+                show_focus_ring: false,
+            }
+        );
+
+        let hovered = dropdown_visual_state(
+            false,
+            InteractionState {
+                hovered: true,
+                pressed: false,
+                focused: false,
+            },
+        );
+        assert_eq!(hovered.surface, ControlSurfaceStyle::Hover);
+        assert_eq!(hovered.border, ControlBorderStyle::Hover);
+        assert!(!hovered.show_focus_ring);
+
+        let pressed = dropdown_visual_state(
+            false,
+            InteractionState {
+                hovered: true,
+                pressed: true,
+                focused: false,
+            },
+        );
+        assert_eq!(pressed.surface, ControlSurfaceStyle::Active);
+        assert_eq!(pressed.border, ControlBorderStyle::Active);
+        assert!(!pressed.show_focus_ring);
+
+        let mouse_open = dropdown_visual_state(true, InteractionState::default());
+        assert_eq!(mouse_open.surface, ControlSurfaceStyle::Active);
+        assert_eq!(mouse_open.border, ControlBorderStyle::Active);
+        assert!(!mouse_open.show_focus_ring);
+
+        let tab_focused_closed = dropdown_visual_state(
+            false,
+            InteractionState {
+                hovered: false,
+                pressed: false,
+                focused: true,
+            },
+        );
+        assert_eq!(tab_focused_closed.border, ControlBorderStyle::Idle);
+        assert!(tab_focused_closed.show_focus_ring);
+
+        let tab_focused_open = dropdown_visual_state(
+            true,
+            InteractionState {
+                hovered: false,
+                pressed: false,
+                focused: true,
+            },
+        );
+        assert_eq!(tab_focused_open.border, ControlBorderStyle::Active);
+        assert!(tab_focused_open.show_focus_ring);
+    }
+
+    #[test]
+    fn input_visual_state_distinguishes_mouse_hover_click_from_tab_focus() {
+        let idle_empty = input_visual_state(
+            InputContentState {
+                editing: false,
+                is_empty: true,
+                is_valid: false,
+            },
+            InteractionState::default(),
+        );
+        assert_eq!(
+            idle_empty,
+            InputVisualState {
+                surface: ControlSurfaceStyle::Idle,
+                border: ControlBorderStyle::Idle,
+                show_focus_ring: false,
+                caret_is_focus_accent: false,
+            }
+        );
+
+        let idle_saved = input_visual_state(
+            InputContentState {
+                editing: false,
+                is_empty: false,
+                is_valid: true,
+            },
+            InteractionState::default(),
+        );
+        assert_eq!(idle_saved.border, ControlBorderStyle::Saved);
+        assert!(!idle_saved.show_focus_ring);
+
+        let hovered_saved = input_visual_state(
+            InputContentState {
+                editing: false,
+                is_empty: false,
+                is_valid: true,
+            },
+            InteractionState {
+                hovered: true,
+                pressed: false,
+                focused: false,
+            },
+        );
+        assert_eq!(hovered_saved.surface, ControlSurfaceStyle::Hover);
+        assert_eq!(hovered_saved.border, ControlBorderStyle::Hover);
+        assert!(!hovered_saved.show_focus_ring);
+
+        let mouse_pressed = input_visual_state(
+            InputContentState {
+                editing: false,
+                is_empty: true,
+                is_valid: false,
+            },
+            InteractionState {
+                hovered: true,
+                pressed: true,
+                focused: false,
+            },
+        );
+        assert_eq!(mouse_pressed.surface, ControlSurfaceStyle::Active);
+        assert_eq!(mouse_pressed.border, ControlBorderStyle::Active);
+        assert!(!mouse_pressed.show_focus_ring);
+
+        let mouse_editing = input_visual_state(
+            InputContentState {
+                editing: true,
+                is_empty: false,
+                is_valid: true,
+            },
+            InteractionState::default(),
+        );
+        assert_eq!(mouse_editing.surface, ControlSurfaceStyle::Active);
+        assert_eq!(mouse_editing.border, ControlBorderStyle::Active);
+        assert!(!mouse_editing.show_focus_ring);
+        assert!(!mouse_editing.caret_is_focus_accent);
+
+        let tab_editing = input_visual_state(
+            InputContentState {
+                editing: true,
+                is_empty: false,
+                is_valid: true,
+            },
+            InteractionState {
+                hovered: false,
+                pressed: false,
+                focused: true,
+            },
+        );
+        assert_eq!(tab_editing.surface, ControlSurfaceStyle::Active);
+        assert_eq!(tab_editing.border, ControlBorderStyle::Active);
+        assert!(tab_editing.show_focus_ring);
+        assert!(tab_editing.caret_is_focus_accent);
+    }
+
+    #[test]
+    fn input_visual_state_preserves_validation_borders() {
+        let editing_invalid = input_visual_state(
+            InputContentState {
+                editing: true,
+                is_empty: false,
+                is_valid: false,
+            },
+            InteractionState::default(),
+        );
+        assert_eq!(editing_invalid.border, ControlBorderStyle::Warning);
+
+        let idle_invalid = input_visual_state(
+            InputContentState {
+                editing: false,
+                is_empty: false,
+                is_valid: false,
+            },
+            InteractionState {
+                hovered: true,
+                pressed: false,
+                focused: false,
+            },
+        );
+        assert_eq!(idle_invalid.border, ControlBorderStyle::Error);
     }
 }

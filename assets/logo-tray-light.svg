@@ -1,6 +1,6 @@
 <svg width="32" height="32" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg">
-<path d="M11 6L16 11L11 16L6 11Z" fill="#100F0D"/>
-<path d="M21 6L26 11L21 16L16 11Z" fill="#100F0D"/>
-<path d="M11 16L16 21L11 26L6 21Z" fill="#100F0D"/>
-<path d="M21 16L26 21L21 26L16 21Z" fill="#100F0D"/>
+<path d="M6 9L16 9L11 14Z" fill="#100F0D"/>
+<path d="M16 9L26 9L21 14Z" fill="#100F0D"/>
+<path d="M11 14L16 19L11 24L6 19Z" fill="#100F0D"/>
+<path d="M21 14L26 19L21 24L16 19Z" fill="#100F0D"/>
 </svg>

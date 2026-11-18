@@ -45,7 +45,7 @@ mod tests {
 
     #[test]
     fn single_instance_guard_prevents_duplicate_acquisition() {
-        let name = w!("Local\\tidal-rpc-rust-test-instance-lock");
+        let name = w!("Local\\rusty-tidal-rpc-test-instance-lock");
         let first = SingleInstanceGuard::acquire(name);
         assert!(first.is_some(), "First acquisition must succeed");
 

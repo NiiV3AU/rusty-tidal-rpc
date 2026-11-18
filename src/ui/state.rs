@@ -228,7 +228,6 @@ impl FloatAnim {
 pub(crate) struct ToggleAnimations {
     pub(crate) presence: FloatAnim,
     pub(crate) autostart: FloatAnim,
-    pub(crate) listen_btn: FloatAnim,
     pub(crate) timestamps: FloatAnim,
     pub(crate) diagnostics: FloatAnim,
     pub(crate) providers: [FloatAnim; 3],
@@ -240,7 +239,6 @@ impl ToggleAnimations {
         Self {
             presence: FloatAnim::new_bool(config.presence_enabled),
             autostart: FloatAnim::new_bool(autostart),
-            listen_btn: FloatAnim::new_bool(config.show_listen_button),
             timestamps: FloatAnim::new_bool(config.show_timestamps),
             diagnostics: FloatAnim::new_bool(config.diagnostic_logging),
             providers: [
@@ -255,8 +253,6 @@ impl ToggleAnimations {
     pub(crate) fn sync_immediate(&mut self, config: &AppConfig, autostart: bool) {
         self.presence.set_immediate_bool(config.presence_enabled);
         self.autostart.set_immediate_bool(autostart);
-        self.listen_btn
-            .set_immediate_bool(config.show_listen_button);
         self.timestamps.set_immediate_bool(config.show_timestamps);
         self.diagnostics
             .set_immediate_bool(config.diagnostic_logging);
@@ -283,7 +279,6 @@ impl ToggleAnimations {
         let mut animating = false;
         animating |= self.presence.update(now);
         animating |= self.autostart.update(now);
-        animating |= self.listen_btn.update(now);
         animating |= self.timestamps.update(now);
         animating |= self.diagnostics.update(now);
         for p in &mut self.providers {
@@ -328,6 +323,7 @@ pub(crate) struct FlyoutState {
     pub(crate) event_tx: Sender<AppEvent>,
     pub(crate) running: Arc<AtomicBool>,
     pub(crate) hovered_control: Option<ControlId>,
+    pub(crate) pressed_control: Option<ControlId>,
     pub(crate) focused_control: Option<ControlId>,
     pub(crate) open_dropdown: Option<DropdownKind>,
     pub(crate) dropdown_highlighted: usize,
@@ -339,6 +335,7 @@ pub(crate) struct FlyoutState {
     pub(crate) cursor_arrow: HCURSOR,
     pub(crate) cursor_hand: HCURSOR,
     pub(crate) cursor_ibeam: HCURSOR,
+    pub(crate) cursor_not_allowed: HCURSOR,
     pub(crate) suppressed_tray_reopen_until: Option<Instant>,
     pub(crate) last_error_notice: Option<String>,
     pub(crate) last_error_control: Option<ControlId>,

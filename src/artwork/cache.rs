@@ -438,7 +438,7 @@ mod tests {
     use super::*;
 
     fn test_temp_dir(name: &str) -> PathBuf {
-        let dir = env::temp_dir().join(format!("tidal-rpc-rust-{name}-{}", std::process::id()));
+        let dir = env::temp_dir().join(format!("rusty-tidal-rpc-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir

@@ -20,6 +20,7 @@ pub(crate) struct PresenceSnapshot {
     pub(crate) paused_position_sec: Option<i64>,
     pub(crate) status_display: StatusDisplayMode,
     pub(crate) show_listen_button: bool,
+    pub(crate) link_track_metadata: bool,
     pub(crate) show_timestamps: bool,
     pub(crate) discord_app_id: Option<String>,
 }
@@ -43,6 +44,7 @@ impl PresenceSnapshot {
             },
             status_display: config.status_display,
             show_listen_button: config.show_listen_button,
+            link_track_metadata: config.link_track_metadata,
             show_timestamps: config.show_timestamps,
             discord_app_id: config.discord_app_id.clone(),
         }
@@ -84,19 +86,23 @@ mod tests {
     }
 
     #[test]
-    fn presence_snapshot_show_listen_button_diff() {
+    fn presence_snapshot_track_link_mode_diff() {
         let track = sample_track();
-        let cfg1 = AppConfig {
-            show_listen_button: true,
-            ..AppConfig::default()
-        };
-        let cfg2 = AppConfig {
-            show_listen_button: false,
-            ..AppConfig::default()
-        };
-        let snap1 = PresenceSnapshot::from_track(&track, 1_000_000, &cfg1);
-        let snap2 = PresenceSnapshot::from_track(&track, 1_000_000, &cfg2);
-        assert_ne!(snap1, snap2);
+        let snaps: Vec<_> = crate::config::TrackLinkMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let mut cfg = AppConfig::default();
+                cfg.set_track_link_mode(mode);
+                PresenceSnapshot::from_track(&track, 1_000_000, &cfg)
+            })
+            .collect();
+        for (i, a) in snaps.iter().enumerate() {
+            for (j, b) in snaps.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b);
+                }
+            }
+        }
     }
 
     #[test]
