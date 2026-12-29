@@ -43,7 +43,9 @@ use windows::{
     core::{BOOL, Error as WinError, GUID, PCWSTR, Result as WinResult, w},
 };
 
-use crate::platform::diagnostics;
+use crate::platform::{
+    branding::TRAY_HOST_WINDOW_CLASS, diagnostics, handover::WM_APP_SHOW_FLYOUT,
+};
 
 pub(crate) mod icon_svg;
 
@@ -57,7 +59,6 @@ pub(crate) const WM_APP_TRAY_MENU_CLOSED: u32 = WM_APP + 11;
 const TIMER_ID_ADD_ICON: usize = 1;
 const ADD_ICON_RETRY_MS: u32 = 2_000;
 const MAX_ADD_ICON_RETRIES: u32 = 30;
-const TRAY_HOST_WINDOW_CLASS: PCWSTR = w!("RustyTidalRpcTrayHost");
 const TRAY_HOST_WINDOW_TITLE: PCWSTR = w!("RustyTidalRpcTrayHost");
 
 const MENU_CMD_OPEN_SETTINGS: u16 = 1;
@@ -92,7 +93,7 @@ struct TrayMenuState {
 struct TrayWindowState {
     taskbar_created_msg: u32,
     remaining_add_retries: Cell<u32>,
-    tooltip_utf16: [u16; 128],
+    tooltip_utf16: Arc<Mutex<[u16; 128]>>,
     icon_raw: Arc<AtomicIsize>,
     menu_state: Arc<Mutex<TrayMenuState>>,
     on_action: Box<dyn Fn(TrayAction) + Send + 'static>,
@@ -127,7 +128,7 @@ pub(crate) struct NativeTray {
     hwnd: HWND,
     icon_raw: Arc<AtomicIsize>,
     menu_state: Arc<Mutex<TrayMenuState>>,
-    tooltip_utf16: [u16; 128],
+    tooltip_utf16: Arc<Mutex<[u16; 128]>>,
     light_theme: bool,
     status: TrayStatus,
     icon_synced: bool,
@@ -154,7 +155,8 @@ impl NativeTray {
         let hicon = create_tray_hicon(light_theme, status)?;
         let icon_raw = Arc::new(AtomicIsize::new(hicon.0 as isize));
         let menu_state = Arc::new(Mutex::new(TrayMenuState::default()));
-        let tooltip_utf16 = encode_tooltip_utf16(tooltip);
+        let encoded_tooltip = encode_tooltip_utf16(tooltip);
+        let tooltip_utf16 = Arc::new(Mutex::new(encoded_tooltip));
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
         let hwnd = match unsafe {
@@ -188,7 +190,7 @@ impl NativeTray {
         let state = Box::new(TrayWindowState {
             taskbar_created_msg,
             remaining_add_retries: Cell::new(MAX_ADD_ICON_RETRIES),
-            tooltip_utf16,
+            tooltip_utf16: Arc::clone(&tooltip_utf16),
             icon_raw: Arc::clone(&icon_raw),
             menu_state: Arc::clone(&menu_state),
             on_action: Box::new(on_action),
@@ -207,7 +209,7 @@ impl NativeTray {
             icon_synced: false,
         };
 
-        tray.icon_synced = register_icon(hwnd, hicon, &tooltip_utf16);
+        tray.icon_synced = register_icon(hwnd, hicon, &encoded_tooltip);
         if !tray.icon_synced {
             diagnostics::log_warn("tray", "Taskbar did not accept the tray icon yet; retrying");
             unsafe {
@@ -237,7 +239,8 @@ impl NativeTray {
         self.light_theme = light_theme;
         self.status = status;
 
-        let nid = build_notify_icon_data(self.hwnd, NIF_ICON, new_hicon, &self.tooltip_utf16);
+        let tooltip = current_tooltip(&self.tooltip_utf16);
+        let nid = build_notify_icon_data(self.hwnd, NIF_ICON, new_hicon, &tooltip);
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const nid) }.as_bool() {
             self.icon_synced = true;
             return Ok(());
@@ -247,7 +250,7 @@ impl NativeTray {
             self.hwnd,
             NIF_MESSAGE | NIF_ICON | NIF_TIP,
             new_hicon,
-            &self.tooltip_utf16,
+            &tooltip,
         );
         if unsafe { Shell_NotifyIconW(NIM_ADD, &raw const add_nid) }.as_bool() {
             self.icon_synced = true;
@@ -256,6 +259,31 @@ impl NativeTray {
 
         self.icon_synced = false;
         anyhow::bail!("Shell_NotifyIconW(NIM_MODIFY) failed")
+    }
+
+    pub(crate) fn set_tooltip(&self, tooltip: &str) {
+        let encoded = encode_tooltip_utf16(tooltip);
+        {
+            let mut stored = self
+                .tooltip_utf16
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if *stored == encoded {
+                return;
+            }
+            *stored = encoded;
+        }
+        let nid = build_notify_icon_data(self.hwnd, NIF_TIP, HICON::default(), &encoded);
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &raw const nid);
+        }
+    }
+
+    /// Opens the settings flyout as if the tray icon had been clicked.
+    pub(crate) fn request_flyout(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(self.hwnd), WM_APP_SHOW_FLYOUT, WPARAM(0), LPARAM(0));
+        }
     }
 
     pub(crate) fn set_menu_state(&self, presence_enabled: bool, autostart_enabled: bool) {
@@ -419,6 +447,10 @@ fn create_tray_hicon(light_theme: bool, status: TrayStatus) -> Result<HICON> {
     rgba_to_hicon(&rgba, TRAY_ICON_SIZE, TRAY_ICON_SIZE)
 }
 
+fn current_tooltip(shared: &Mutex<[u16; 128]>) -> [u16; 128] {
+    *shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn encode_tooltip_utf16(tooltip: &str) -> [u16; 128] {
     let mut buf = [0_u16; 128];
     let mut len = 0_usize;
@@ -468,7 +500,7 @@ fn retry_register_icon(hwnd: HWND, state: &TrayWindowState) {
     let remaining = state.remaining_add_retries.get().saturating_sub(1);
     state.remaining_add_retries.set(remaining);
     let icon = HICON(state.icon_raw.load(Ordering::Acquire) as *mut c_void);
-    let registered = register_icon(hwnd, icon, &state.tooltip_utf16);
+    let registered = register_icon(hwnd, icon, &current_tooltip(&state.tooltip_utf16));
     if registered {
         diagnostics::log_info("tray", "Tray icon registered after retry");
     } else if remaining == 0 {
@@ -640,7 +672,7 @@ fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
 
     if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
         let icon = HICON(state.icon_raw.load(Ordering::Acquire) as *mut c_void);
-        if !register_icon(hwnd, icon, &state.tooltip_utf16) {
+        if !register_icon(hwnd, icon, &current_tooltip(&state.tooltip_utf16)) {
             diagnostics::log_warn(
                 "tray",
                 "Failed to re-register tray icon on TaskbarCreated broadcast",
@@ -651,6 +683,12 @@ fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
 
     if msg == WM_TIMER && wparam.0 == TIMER_ID_ADD_ICON {
         retry_register_icon(hwnd, state);
+        return LRESULT(0);
+    }
+
+    if msg == WM_APP_SHOW_FLYOUT {
+        let tray_rect = query_tray_rect(hwnd, None);
+        (state.on_action)(TrayAction::OpenFlyout { tray_rect });
         return LRESULT(0);
     }
 
@@ -710,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn close_request_quits_instead_of_destroying_the_host_window() {
+    fn host_window_answers_requests_from_a_second_start() {
         let hinstance = HINSTANCE::from(unsafe { GetModuleHandleW(None) }.expect("module handle"));
         register_tray_window_class(hinstance).expect("window class");
         let hwnd = unsafe {
@@ -734,7 +772,7 @@ mod tests {
         let state = Box::new(TrayWindowState {
             taskbar_created_msg: 0,
             remaining_add_retries: Cell::new(0),
-            tooltip_utf16: [0; 128],
+            tooltip_utf16: Arc::new(Mutex::new([0; 128])),
             icon_raw: Arc::default(),
             menu_state: Arc::default(),
             on_action: Box::new(move |action| {
@@ -746,6 +784,12 @@ mod tests {
         unsafe { SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
 
         assert_eq!(action_rx.try_recv(), Ok(TrayAction::Quit));
+
+        unsafe { SendMessageW(hwnd, WM_APP_SHOW_FLYOUT, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(matches!(
+            action_rx.try_recv(),
+            Ok(TrayAction::OpenFlyout { .. })
+        ));
         assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
         unsafe { DestroyWindow(hwnd) }.expect("destroy host window");
     }

@@ -26,7 +26,7 @@ use anyhow::Result;
 use model::{AppEvent, DiscordConnectionState, PlaybackState, UiNotifier, UiStatusSnapshot};
 use platform::{
     branding::{APP_DISPLAY_NAME, SINGLE_INSTANCE_MUTEX},
-    diagnostics, instance,
+    diagnostics, handover,
 };
 use tray::{NativeTray, TrayAction, TrayStatus, WM_APP_TRAY_MENU_CLOSED};
 use ui::Win32UiNotifier;
@@ -133,6 +133,22 @@ const fn compute_tray_status(snapshot: &UiStatusSnapshot, presence_enabled: bool
     }
 }
 
+fn tray_tooltip(snapshot: &UiStatusSnapshot, status: TrayStatus) -> String {
+    let track = snapshot.track_title.as_deref().unwrap_or_default();
+    let artist = &snapshot.artist;
+    let detail = match status {
+        _ if snapshot.discord_state == DiscordConnectionState::Stopped => {
+            "Stopped. Quit and start the app again.".to_owned()
+        }
+        TrayStatus::Playing => format!("{track} – {artist}"),
+        TrayStatus::Paused => format!("Paused: {track} – {artist}"),
+        TrayStatus::Disconnected => "Waiting for Discord".to_owned(),
+        TrayStatus::Disabled => "Discord Presence is off".to_owned(),
+        TrayStatus::Idle => "Nothing playing in TIDAL".to_owned(),
+    };
+    format!("{APP_DISPLAY_NAME}\n{detail}")
+}
+
 fn sync_tray_from_state(
     tray: &mut NativeTray,
     status_snapshot: &RwLock<UiStatusSnapshot>,
@@ -145,6 +161,7 @@ fn sync_tray_from_state(
 
     if let Ok(snap) = status_snapshot.read() {
         let next_status = compute_tray_status(&snap, cfg.presence_enabled);
+        tray.set_tooltip(&tray_tooltip(&snap, next_status));
         if next_status != *current_status {
             *current_status = next_status;
             if let Err(err) = tray.set_theme_and_status(light_theme, *current_status) {
@@ -164,8 +181,7 @@ fn main() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
-    let Some(instance) = instance::SingleInstanceGuard::acquire(SINGLE_INSTANCE_MUTEX) else {
-        diagnostics::log_info("app", "Already running; exiting duplicate instance.");
+    let Some(instance) = handover::acquire_or_hand_over(SINGLE_INSTANCE_MUTEX) else {
         return Ok(());
     };
 
@@ -173,6 +189,8 @@ fn main() -> Result<()> {
     let initial_config = config::load_config();
     diagnostics::set_file_logging_enabled(initial_config.diagnostic_logging);
     log_startup(&initial_config);
+    let first_run = prepare_first_run(&initial_config);
+    keep_autostart_working();
     let status_snapshot = Arc::new(RwLock::new(UiStatusSnapshot::default()));
 
     let (event_tx, event_rx) = channel::<AppEvent>();
@@ -239,6 +257,10 @@ fn main() -> Result<()> {
         &mut initial_tray_status,
     );
 
+    if first_run {
+        tray.request_flyout();
+    }
+
     run_message_loop(
         &mut tray,
         &status_snapshot,
@@ -255,6 +277,31 @@ fn main() -> Result<()> {
     coordinator.join_within(SHUTDOWN_TIMEOUT);
     drop(instance);
     Ok(())
+}
+
+/// Saves the initial settings on the very first start and returns whether this is one.
+fn prepare_first_run(config: &config::AppConfig) -> bool {
+    if config::has_saved_config() {
+        return false;
+    }
+    if let Err(err) = config::save_config(config) {
+        diagnostics::log_warn("config", &format!("Failed to save settings: {err:#}"));
+    }
+    true
+}
+
+/// Development builds leave the autostart entry of an installed version alone.
+fn keep_autostart_working() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    match config::repoint_autostart() {
+        Ok(true) => diagnostics::log_info("app", "Autostart now points to this executable"),
+        Ok(false) => {}
+        Err(err) => {
+            diagnostics::log_warn("app", &format!("Failed to update autostart: {err:#}"));
+        }
+    }
 }
 
 fn log_startup(config: &config::AppConfig) {
@@ -336,6 +383,27 @@ mod tests {
 
         snap.discord_state = DiscordConnectionState::Disconnected;
         assert_eq!(compute_tray_status(&snap, true), TrayStatus::Disconnected);
+    }
+
+    #[test]
+    fn tray_tooltip_tells_what_the_app_is_doing() {
+        let snap = UiStatusSnapshot {
+            track_title: Some("Song".to_owned()),
+            artist: "Artist".to_owned(),
+            ..UiStatusSnapshot::default()
+        };
+        for (status, expected) in [
+            (TrayStatus::Playing, "Song – Artist"),
+            (TrayStatus::Paused, "Paused: Song – Artist"),
+            (TrayStatus::Disconnected, "Waiting for Discord"),
+            (TrayStatus::Disabled, "Discord Presence is off"),
+            (TrayStatus::Idle, "Nothing playing in TIDAL"),
+        ] {
+            assert_eq!(
+                tray_tooltip(&snap, status),
+                format!("{APP_DISPLAY_NAME}\n{expected}")
+            );
+        }
     }
 
     #[test]

@@ -15,5 +15,6 @@ pub(crate) const LEGACY_REG_APP_KEYS: [PCWSTR; 2] = [
 pub(crate) const REG_AUTOSTART_VAL: PCWSTR = w!("RustyTidalRpc");
 pub(crate) const LEGACY_REG_AUTOSTART_VALS: [PCWSTR; 2] =
     [w!("TidalRpcRust"), w!("TidalDiscordRpc")];
+pub(crate) const TRAY_HOST_WINDOW_CLASS: PCWSTR = w!("RustyTidalRpcTrayHost");
 pub(crate) const FLYOUT_WINDOW_CLASS: PCWSTR = w!("RustyTidalRpcFlyout");
 pub(crate) const FLYOUT_WINDOW_TITLE: PCWSTR = w!("Rusty TIDAL RPC");
