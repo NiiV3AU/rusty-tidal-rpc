@@ -1,5 +1,5 @@
 use crate::{
-    config::{AppConfig, ArtworkProvider},
+    config::{AppConfig, ArtworkProvider, TidalCredentials},
     model::track::{PlaybackState, TrackKey, compute_effective_position_ms},
 };
 
@@ -12,6 +12,7 @@ pub(crate) struct ArtworkRequest {
     pub(crate) generation: u64,
     pub(crate) country_code: Option<String>,
     pub(crate) providers: Vec<ArtworkProvider>,
+    pub(crate) tidal_credentials: Option<TidalCredentials>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

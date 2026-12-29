@@ -41,13 +41,7 @@ impl ArtworkWorker {
         Self::spawn_inner(
             running,
             move |track, req, is_cancelled, cancel| {
-                resolver.lookup_with_config_cancellable(
-                    track,
-                    req.country_code.as_deref(),
-                    &req.providers,
-                    cancel,
-                    is_cancelled,
-                )
+                resolver.lookup(track, req, cancel, is_cancelled)
             },
             on_resolved,
         )
@@ -149,15 +143,13 @@ impl ArtworkWorker {
                     let shutting_down =
                         !running.load(Ordering::Relaxed) || worker_closed.load(Ordering::Acquire);
                     if !shutting_down && (outcome.url.is_some() || !superseded) {
-                        let error = (outcome.url.is_none() && outcome.had_error)
-                            .then(|| "Artwork provider lookup failed".to_owned());
                         callback(ArtworkResult {
                             key: request.key,
                             url: outcome.url,
                             track_url: outcome.track_url,
                             provider: outcome.provider,
                             generation: request.generation,
-                            error,
+                            error: outcome.error,
                         });
                     }
                 }
@@ -239,6 +231,7 @@ mod tests {
             generation,
             country_code: None,
             providers: vec![ArtworkProvider::Tidal],
+            tidal_credentials: None,
         }
     }
 
@@ -274,7 +267,7 @@ mod tests {
                 url: Some(format!("https://example.com/{}.jpg", track.title)),
                 track_url: None,
                 provider: Some(ArtworkProvider::Tidal),
-                had_error: false,
+                error: None,
             }
         };
 
@@ -326,13 +319,13 @@ mod tests {
                     url: Some("https://resources.tidal.com/images/a/1280x1280.jpg".into()),
                     track_url: Some("https://tidal.com/browse/track/99".into()),
                     provider: Some(ArtworkProvider::Tidal),
-                    had_error: false,
+                    error: None,
                 },
                 "ApiError" => ArtworkLookupOutcome {
                     url: None,
                     track_url: None,
                     provider: None,
-                    had_error: true,
+                    error: Some("lookup failed".to_owned()),
                 },
                 _ => ArtworkLookupOutcome::default(),
             };

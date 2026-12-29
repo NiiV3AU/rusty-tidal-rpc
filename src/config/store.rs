@@ -602,6 +602,8 @@ mod tests {
             link_track_metadata: true,
             show_timestamps: false,
             discord_app_id: Some("123456789012345678".to_string()),
+            tidal_client_id: Some("client-id-1234".to_string()),
+            tidal_client_secret: Some(crate::config::Secret::new("top-secret-value")),
             diagnostic_logging: true,
         };
 

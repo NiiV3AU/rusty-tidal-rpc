@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     sync::{Arc, RwLock, atomic::AtomicBool, mpsc::Sender},
     time::Instant,
 };
@@ -13,12 +14,13 @@ use crate::{
     config::{self, AppConfig},
     model::{AppEvent, UiStatusSnapshot},
     ui::{
-        layout::{ControlId, DropdownKind, PROVIDERS_ROW_STRIDE},
+        layout::{ControlId, DropdownKind, PROVIDERS_ROW_STRIDE, TextInputKind},
         theme::{CachedGeometries, RenderResources, TextFormats},
     },
 };
 
-pub(crate) const MAX_DISCORD_APP_ID_LEN: usize = 20;
+const MAX_DISCORD_APP_ID_LEN: usize = 20;
+const MAX_MASK_LEN: usize = 24;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CountryInputStateMachine {
@@ -85,68 +87,129 @@ impl CountryInputStateMachine {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct DiscordAppIdInputState {
+/// Editing state of a single-line text field.
+///
+/// The Client Secret is write-only: the field starts empty and never shows the stored value.
+pub(crate) struct TextInputState {
+    pub(crate) kind: TextInputKind,
     pub(crate) text: String,
     pub(crate) focused: bool,
+    edited: bool,
 }
 
 #[expect(
     clippy::option_option,
-    reason = "Outer Option = edit committed; inner Option = reset to default vs custom ID"
+    reason = "Outer Option = edit committed; inner Option = removed vs new value"
 )]
-impl DiscordAppIdInputState {
-    pub(crate) fn new(initial: Option<&str>) -> Self {
-        Self {
-            text: initial.unwrap_or_default().to_owned(),
+impl TextInputState {
+    pub(crate) fn new(kind: TextInputKind, stored: Option<&str>) -> Self {
+        let mut state = Self {
+            kind,
+            text: String::new(),
             focused: false,
+            edited: false,
+        };
+        state.reset(stored);
+        state
+    }
+
+    const fn is_masked(&self) -> bool {
+        matches!(self.kind, TextInputKind::TidalClientSecret)
+    }
+
+    const fn max_len(&self) -> usize {
+        match self.kind {
+            TextInputKind::DiscordAppId => MAX_DISCORD_APP_ID_LEN,
+            TextInputKind::TidalClientId | TextInputKind::TidalClientSecret => {
+                config::MAX_TIDAL_CREDENTIAL_LEN
+            }
         }
     }
 
-    pub(crate) fn on_char(&mut self, ch: char) -> bool {
-        if !ch.is_ascii_digit() || self.text.len() >= MAX_DISCORD_APP_ID_LEN {
-            return false;
+    const fn accepts(&self, ch: char) -> bool {
+        match self.kind {
+            TextInputKind::DiscordAppId => ch.is_ascii_digit(),
+            TextInputKind::TidalClientId | TextInputKind::TidalClientSecret => {
+                ch.is_ascii_graphic()
+            }
         }
-        self.text.push(ch);
-        true
     }
 
-    pub(crate) fn on_backspace(&mut self) -> bool {
-        self.text.pop().is_some()
+    pub(crate) fn is_valid(&self) -> bool {
+        match self.kind {
+            TextInputKind::DiscordAppId => config::is_valid_discord_app_id(&self.text),
+            TextInputKind::TidalClientId => config::is_valid_tidal_client_id(&self.text),
+            TextInputKind::TidalClientSecret => config::is_valid_tidal_client_secret(&self.text),
+        }
     }
 
-    pub(crate) fn on_delete(&mut self) -> bool {
-        if self.text.is_empty() {
-            false
+    pub(crate) fn display_text(&self) -> Cow<'_, str> {
+        if self.is_masked() {
+            Cow::Owned("•".repeat(self.text.len().min(MAX_MASK_LEN)))
         } else {
-            self.text.clear();
-            true
+            Cow::Borrowed(&self.text)
         }
     }
 
-    pub(crate) fn on_finalize(&mut self, current_config: Option<&str>) -> Option<Option<String>> {
+    fn reset(&mut self, stored: Option<&str>) {
+        self.edited = false;
+        self.text.clear();
+        if !self.is_masked() {
+            self.text.push_str(stored.unwrap_or_default());
+        }
+    }
+
+    pub(crate) fn on_char(&mut self, ch: char) {
+        if self.accepts(ch) && self.text.len() < self.max_len() {
+            self.text.push(ch);
+            self.edited = true;
+        }
+    }
+
+    /// Replaces the whole text, because the field has no selection.
+    pub(crate) fn on_paste(&mut self, pasted: &str) {
+        let pasted = pasted.trim();
+        if pasted.is_empty()
+            || pasted.len() > self.max_len()
+            || !pasted.chars().all(|ch| self.accepts(ch))
+        {
+            return;
+        }
+        pasted.clone_into(&mut self.text);
+        self.edited = true;
+    }
+
+    pub(crate) fn on_backspace(&mut self) {
+        if self.text.pop().is_some() {
+            // Emptying the masked field only discards the new entry, not the stored secret.
+            self.edited = !(self.is_masked() && self.text.is_empty());
+        }
+    }
+
+    pub(crate) fn on_delete(&mut self) {
+        self.text.clear();
+        self.edited = true;
+    }
+
+    pub(crate) fn on_finalize(&mut self, stored: Option<&str>) -> Option<Option<String>> {
         self.focused = false;
-        let trimmed = self.text.trim();
-        if trimmed.is_empty() {
-            self.text.clear();
-            Some(None)
-        } else if config::is_valid_discord_app_id(trimmed) {
-            let normalized = trimmed.to_owned();
-            self.text.clone_from(&normalized);
-            Some(Some(normalized))
-        } else {
-            current_config
-                .unwrap_or_default()
-                .clone_into(&mut self.text);
+        let committed = if !self.edited {
             None
+        } else if self.text.is_empty() {
+            Some(None)
+        } else {
+            self.is_valid().then(|| Some(self.text.clone()))
+        };
+        match &committed {
+            Some(value) => self.reset(value.as_deref()),
+            None => self.reset(stored),
         }
+        committed
     }
 
-    pub(crate) fn on_escape(&mut self, current_config: Option<&str>) {
+    pub(crate) fn on_escape(&mut self, stored: Option<&str>) {
         self.focused = false;
-        current_config
-            .unwrap_or_default()
-            .clone_into(&mut self.text);
+        self.reset(stored);
     }
 }
 
@@ -329,7 +392,7 @@ pub(crate) struct FlyoutState {
     pub(crate) dropdown_highlighted: usize,
     pub(crate) progress_timer_active: bool,
     pub(crate) country_state: CountryInputStateMachine,
-    pub(crate) discord_app_id_state: DiscordAppIdInputState,
+    pub(crate) text_inputs: [TextInputState; 3],
     pub(crate) cursor_blink_start: Instant,
     pub(crate) anims: ToggleAnimations,
     pub(crate) cursor_arrow: HCURSOR,
@@ -381,70 +444,82 @@ mod tests {
         assert_eq!(sm.text, "US");
     }
 
-    #[test]
-    fn discord_app_id_input_state_validates_caps_and_reverts() {
-        let mut sm = DiscordAppIdInputState::new(None);
-        assert_eq!(sm.text, "");
-        assert!(!sm.focused);
-
-        assert!(!sm.on_char('a'));
-        assert!(!sm.on_char(' '));
-        assert!(!sm.on_char('-'));
-        assert_eq!(sm.text, "");
-
-        for digit in "12345678901234567890".chars() {
-            assert!(sm.on_char(digit));
+    fn type_text(input: &mut TextInputState, text: &str) {
+        for ch in text.chars() {
+            input.on_char(ch);
         }
-        assert_eq!(sm.text, "12345678901234567890");
-        assert!(!sm.on_char('9'));
-        assert_eq!(sm.text.len(), 20);
+    }
 
-        sm.focused = true;
+    #[test]
+    fn discord_app_id_input_filters_caps_and_reverts() {
+        const STORED: &str = "584458858731405315";
+        let mut input = TextInputState::new(TextInputKind::DiscordAppId, None);
+
+        type_text(&mut input, "a -123456789012345678901");
+        assert_eq!(input.text, "12345678901234567890");
+        input.focused = true;
         assert_eq!(
-            sm.on_finalize(None),
+            input.on_finalize(None),
             Some(Some("12345678901234567890".to_owned()))
         );
-        assert!(!sm.focused);
+        assert!(!input.focused);
+        assert_eq!(input.text, "12345678901234567890");
 
-        assert!(sm.on_backspace());
-        assert_eq!(sm.text.len(), 19);
-        assert!(sm.on_delete());
-        assert_eq!(sm.text, "");
-        assert!(!sm.on_delete());
-        assert!(!sm.on_backspace());
+        input.on_delete();
+        assert_eq!(input.on_finalize(Some(STORED)), Some(None));
+        assert_eq!(input.text, "");
 
-        sm.focused = true;
-        assert_eq!(sm.on_finalize(Some("12345678901234567890")), Some(None));
-        assert!(!sm.focused);
+        type_text(&mut input, "12345");
+        assert_eq!(input.on_finalize(Some(STORED)), None);
+        assert_eq!(input.text, STORED);
 
-        for digit in "12345".chars() {
-            assert!(sm.on_char(digit));
+        input.on_backspace();
+        assert_eq!(input.text.len(), STORED.len() - 1);
+        input.on_escape(Some(STORED));
+        assert_eq!(input.text, STORED);
+        assert_eq!(input.on_finalize(Some(STORED)), None);
+    }
+
+    #[test]
+    fn paste_replaces_the_text_or_is_ignored() {
+        let mut input = TextInputState::new(TextInputKind::TidalClientId, Some("old-client-id"));
+        input.on_paste("  new-client-id\r\n");
+        assert_eq!(input.text, "new-client-id");
+        for rejected in ["", "two words", "zwölf-zeichen"] {
+            input.on_paste(rejected);
+            assert_eq!(input.text, "new-client-id");
         }
-        sm.focused = true;
-        assert_eq!(sm.on_finalize(Some("584458858731405315")), None);
-        assert!(!sm.focused);
-        assert_eq!(sm.text, "584458858731405315");
-
-        assert!(sm.on_backspace());
-        assert!(sm.on_backspace());
-        assert_eq!(sm.text, "5844588587314053");
-        sm.focused = true;
-        assert_eq!(sm.on_finalize(None), None);
-        assert_eq!(sm.text, "");
-
-        for digit in "12345678901234567".chars() {
-            assert!(sm.on_char(digit));
-        }
+        input.on_paste(&"a".repeat(config::MAX_TIDAL_CREDENTIAL_LEN + 1));
+        assert_eq!(input.text, "new-client-id");
         assert_eq!(
-            sm.on_finalize(None),
-            Some(Some("12345678901234567".to_owned()))
+            input.on_finalize(Some("old-client-id")),
+            Some(Some("new-client-id".to_owned()))
         );
+    }
 
-        assert!(sm.on_backspace());
-        sm.focused = true;
-        sm.on_escape(Some("584458858731405315"));
-        assert!(!sm.focused);
-        assert_eq!(sm.text, "584458858731405315");
+    #[test]
+    fn secret_input_never_shows_the_stored_or_typed_value() {
+        const STORED: Option<&str> = Some("stored-secret");
+        let mut input = TextInputState::new(TextInputKind::TidalClientSecret, STORED);
+        assert_eq!(input.text, "");
+        assert_eq!(input.on_finalize(STORED), None);
+
+        type_text(&mut input, "abc");
+        assert_eq!(input.display_text(), "•••");
+        for _ in 0..4 {
+            input.on_backspace();
+        }
+        assert_eq!(input.on_finalize(STORED), None);
+
+        input.on_paste("new-secret-value=");
+        assert_eq!(
+            input.on_finalize(STORED),
+            Some(Some("new-secret-value=".to_owned()))
+        );
+        assert_eq!(input.text, "");
+
+        input.on_delete();
+        assert_eq!(input.on_finalize(STORED), Some(None));
     }
 
     #[test]

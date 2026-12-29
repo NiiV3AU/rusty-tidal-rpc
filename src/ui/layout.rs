@@ -1,7 +1,7 @@
 use windows::Win32::Foundation::RECT;
 
 pub(crate) const WIDTH: f32 = 350.0;
-pub(crate) const HEIGHT: f32 = 582.0;
+pub(crate) const HEIGHT: f32 = 642.0;
 
 pub(crate) const CARD_LEFT: f32 = 12.0;
 pub(crate) const CARD_TOP: f32 = 12.0;
@@ -44,10 +44,13 @@ pub(crate) const PROVIDERS_TITLE_TOP: f32 = 404.0;
 pub(crate) const PROVIDERS_ROW_START_Y: f32 = 424.0;
 pub(crate) const PROVIDERS_ROW_STRIDE: f32 = 30.0;
 
-pub(crate) const FOOTER_TOP: f32 = 522.0;
-pub(crate) const FOOTER_BOTTOM: f32 = 570.0;
+pub(crate) const ROW_TIDAL_CLIENT_ID_TOP: f32 = 518.0;
+pub(crate) const ROW_TIDAL_CLIENT_SECRET_TOP: f32 = 546.0;
 
-pub(crate) const DISCORD_APP_ID_INPUT_LEFT: f32 = 166.0;
+pub(crate) const FOOTER_TOP: f32 = 582.0;
+pub(crate) const FOOTER_BOTTOM: f32 = 630.0;
+
+pub(crate) const TEXT_INPUT_LEFT: f32 = 166.0;
 pub(crate) const COUNTRY_INPUT_LEFT: f32 = 238.0;
 pub(crate) const CYCLE_BADGE_LEFT: f32 = 194.0;
 pub(crate) const CONTROL_RIGHT: f32 = 334.0;
@@ -55,6 +58,29 @@ pub(crate) const CONTROL_RIGHT: f32 = 334.0;
 pub(crate) const DROPDOWN_OPTION_HEIGHT: f32 = 24.0;
 pub(crate) const DROPDOWN_PADDING_Y: f32 = 4.0;
 pub(crate) const DROPDOWN_GAP_Y: f32 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextInputKind {
+    DiscordAppId,
+    TidalClientId,
+    TidalClientSecret,
+}
+
+impl TextInputKind {
+    pub(crate) const ALL: [Self; 3] = [
+        Self::DiscordAppId,
+        Self::TidalClientId,
+        Self::TidalClientSecret,
+    ];
+
+    pub(crate) const fn row_top(self) -> f32 {
+        match self {
+            Self::DiscordAppId => ROW_DISCORD_APP_ID_TOP,
+            Self::TidalClientId => ROW_TIDAL_CLIENT_ID_TOP,
+            Self::TidalClientSecret => ROW_TIDAL_CLIENT_SECRET_TOP,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DropdownKind {
@@ -131,7 +157,7 @@ pub(crate) enum ControlId {
     ToggleTimestamps,
     DropdownStatusDisplay,
     CountryInput,
-    DiscordAppIdInput,
+    TextInput(TextInputKind),
     ToggleDiagnostics,
     ProviderUp(usize),
     ProviderDown(usize),
@@ -140,7 +166,7 @@ pub(crate) enum ControlId {
     QuitButton,
 }
 
-pub(crate) const FOCUSABLE_CONTROLS: [ControlId; 18] = [
+pub(crate) const FOCUSABLE_CONTROLS: [ControlId; 20] = [
     ControlId::StatusCapsule,
     ControlId::TogglePresence,
     ControlId::ToggleAutostart,
@@ -149,7 +175,7 @@ pub(crate) const FOCUSABLE_CONTROLS: [ControlId; 18] = [
     ControlId::DropdownTrackLinks,
     ControlId::ToggleTimestamps,
     ControlId::CountryInput,
-    ControlId::DiscordAppIdInput,
+    ControlId::TextInput(TextInputKind::DiscordAppId),
     ControlId::ToggleDiagnostics,
     ControlId::ProviderDown(0),
     ControlId::ProviderToggle(0),
@@ -158,6 +184,8 @@ pub(crate) const FOCUSABLE_CONTROLS: [ControlId; 18] = [
     ControlId::ProviderToggle(1),
     ControlId::ProviderUp(2),
     ControlId::ProviderToggle(2),
+    ControlId::TextInput(TextInputKind::TidalClientId),
+    ControlId::TextInput(TextInputKind::TidalClientSecret),
     ControlId::QuitButton,
 ];
 
@@ -192,7 +220,7 @@ pub(crate) enum CursorKind {
 
 pub(crate) const fn cursor_kind_for_control(control: Option<ControlId>) -> CursorKind {
     match control {
-        Some(ControlId::CountryInput | ControlId::DiscordAppIdInput) => CursorKind::IBeam,
+        Some(ControlId::CountryInput | ControlId::TextInput(_)) => CursorKind::IBeam,
         Some(ControlId::ProviderUp(0) | ControlId::ProviderDown(2)) => CursorKind::NotAllowed,
         Some(
             ControlId::TogglePresence
@@ -268,10 +296,12 @@ pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> O
         return Some(ControlId::CountryInput);
     }
 
-    if (DISCORD_APP_ID_INPUT_LEFT..=CONTROL_RIGHT).contains(&x)
-        && (ROW_DISCORD_APP_ID_TOP..=ROW_DISCORD_APP_ID_TOP + ROW_HEIGHT).contains(&y)
+    if (TEXT_INPUT_LEFT..=CONTROL_RIGHT).contains(&x)
+        && let Some(kind) = TextInputKind::ALL
+            .into_iter()
+            .find(|kind| (kind.row_top()..=kind.row_top() + ROW_HEIGHT).contains(&y))
     {
-        return Some(ControlId::DiscordAppIdInput);
+        return Some(ControlId::TextInput(kind));
     }
 
     for idx in 0..3 {
@@ -319,8 +349,14 @@ pub(crate) const fn tooltip_for_control(control: Option<ControlId>) -> &'static 
         Some(ControlId::CountryInput) => {
             "ISO 3166-1 alpha-2 country code (e.g. DE, US) or empty for Auto."
         }
-        Some(ControlId::DiscordAppIdInput) => {
+        Some(ControlId::TextInput(TextInputKind::DiscordAppId)) => {
             "Custom Discord Application ID (17-20 digits) or empty for Default."
+        }
+        Some(ControlId::TextInput(TextInputKind::TidalClientId)) => {
+            "Client ID of your app on developer.tidal.com. Needed for TIDAL covers and links."
+        }
+        Some(ControlId::TextInput(TextInputKind::TidalClientSecret)) => {
+            "Client Secret of your TIDAL app, stored encrypted. Ctrl+V pastes, Del removes it."
         }
         Some(ControlId::ToggleDiagnostics) => {
             "Writes diagnostic logs to %LOCALAPPDATA%\\rusty-tidal-rpc."
@@ -462,11 +498,11 @@ mod tests {
         assert_eq!(hit_test(280.0, 324.0, None), Some(ControlId::CountryInput));
         assert_eq!(
             hit_test(250.0, 352.0, None),
-            Some(ControlId::DiscordAppIdInput)
+            Some(ControlId::TextInput(TextInputKind::DiscordAppId))
         );
         assert_eq!(
             hit_test(170.0, 352.0, None),
-            Some(ControlId::DiscordAppIdInput)
+            Some(ControlId::TextInput(TextInputKind::DiscordAppId))
         );
         assert_eq!(
             hit_test(300.0, 380.0, None),
@@ -503,11 +539,19 @@ mod tests {
             Some(ControlId::ProviderToggle(2))
         );
 
-        assert_eq!(hit_test(300.0, 546.0, None), Some(ControlId::QuitButton));
+        assert_eq!(
+            hit_test(250.0, 530.0, None),
+            Some(ControlId::TextInput(TextInputKind::TidalClientId))
+        );
+        assert_eq!(
+            hit_test(250.0, 558.0, None),
+            Some(ControlId::TextInput(TextInputKind::TidalClientSecret))
+        );
+        assert_eq!(hit_test(300.0, 606.0, None), Some(ControlId::QuitButton));
 
         assert_eq!(hit_test(50.0, 50.0, None), None);
         assert_eq!(hit_test(0.0, 0.0, None), None);
-        assert_eq!(hit_test(350.0, 582.0, None), None);
+        assert_eq!(hit_test(350.0, HEIGHT, None), None);
     }
 
     #[test]
@@ -546,7 +590,7 @@ mod tests {
 
     #[test]
     fn compute_flyout_position_stays_strictly_within_work_area() {
-        let win = (350, 582);
+        let win = (WIDTH as i32, HEIGHT as i32);
 
         let rc_bottom = RECT {
             left: 0,
@@ -680,7 +724,7 @@ mod tests {
             CursorKind::IBeam
         );
         assert_eq!(
-            cursor_kind_for_control(Some(ControlId::DiscordAppIdInput)),
+            cursor_kind_for_control(Some(ControlId::TextInput(TextInputKind::DiscordAppId))),
             CursorKind::IBeam
         );
         assert_eq!(
@@ -766,10 +810,13 @@ mod tests {
         );
         assert_eq!(
             next_focus_control(Some(ControlId::CountryInput), false),
-            ControlId::DiscordAppIdInput
+            ControlId::TextInput(TextInputKind::DiscordAppId)
         );
         assert_eq!(
-            next_focus_control(Some(ControlId::DiscordAppIdInput), true),
+            next_focus_control(
+                Some(ControlId::TextInput(TextInputKind::DiscordAppId)),
+                true
+            ),
             ControlId::CountryInput
         );
     }

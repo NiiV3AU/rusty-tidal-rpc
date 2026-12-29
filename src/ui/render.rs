@@ -23,21 +23,21 @@ use windows::{
 use windows_numerics::Vector2;
 
 use crate::{
-    config::{self, AppConfig, PauseBehavior, StatusDisplayMode, TrackLinkMode},
+    config::{self, AppConfig, ArtworkProvider, PauseBehavior, StatusDisplayMode, TrackLinkMode},
     model::{ArtworkStatus, DiscordConnectionState, PlaybackState, UiStatusSnapshot, unix_now_ms},
     platform::{diagnostics, region::system_country_code},
     ui::{
         layout::{
             CARD_BOTTOM, CARD_CONTENT_LEFT, CARD_CONTENT_RIGHT, CARD_CONTENT_TOP, CARD_LEFT,
             CARD_RADIUS, CARD_RIGHT, CARD_TOP, CONTROL_RIGHT, COUNTRY_INPUT_LEFT, CYCLE_BADGE_LEFT,
-            ControlId, DISCORD_APP_ID_INPUT_LEFT, DropdownKind, FOOTER_BOTTOM, FOOTER_TOP,
-            GENERAL_TITLE_TOP, HEADER_CONTROL_RADIUS, HEIGHT, PROGRESS_BAR_BOTTOM,
-            PROGRESS_BAR_TOP, PROVIDERS_ROW_START_Y, PROVIDERS_ROW_STRIDE, PROVIDERS_TITLE_TOP,
-            ROW_AUTOSTART_TOP, ROW_COUNTRY_INPUT_TOP, ROW_DIAGNOSTICS_TOP, ROW_DISCORD_APP_ID_TOP,
-            ROW_HEIGHT, ROW_PAUSE_BEHAVIOR_TOP, ROW_PRESENCE_TOP, ROW_STATUS_DISPLAY_TOP,
-            ROW_TIMESTAMPS_TOP, ROW_TRACK_LINKS_TOP, STATUS_CAPSULE_BOTTOM, STATUS_CAPSULE_LEFT,
-            STATUS_CAPSULE_RIGHT, STATUS_CAPSULE_TOP, TRACK_SUBTITLE_BOTTOM, TRACK_SUBTITLE_TOP,
-            TRACK_TITLE_BOTTOM, TRACK_TITLE_TOP, WIDTH, dropdown_menu_rect, dropdown_option_rect,
+            ControlId, DropdownKind, FOOTER_BOTTOM, FOOTER_TOP, GENERAL_TITLE_TOP,
+            HEADER_CONTROL_RADIUS, HEIGHT, PROGRESS_BAR_BOTTOM, PROGRESS_BAR_TOP,
+            PROVIDERS_ROW_START_Y, PROVIDERS_ROW_STRIDE, PROVIDERS_TITLE_TOP, ROW_AUTOSTART_TOP,
+            ROW_COUNTRY_INPUT_TOP, ROW_DIAGNOSTICS_TOP, ROW_HEIGHT, ROW_PAUSE_BEHAVIOR_TOP,
+            ROW_PRESENCE_TOP, ROW_STATUS_DISPLAY_TOP, ROW_TIMESTAMPS_TOP, ROW_TRACK_LINKS_TOP,
+            STATUS_CAPSULE_BOTTOM, STATUS_CAPSULE_LEFT, STATUS_CAPSULE_RIGHT, STATUS_CAPSULE_TOP,
+            TEXT_INPUT_LEFT, TRACK_SUBTITLE_BOTTOM, TRACK_SUBTITLE_TOP, TRACK_TITLE_BOTTOM,
+            TRACK_TITLE_TOP, TextInputKind, WIDTH, dropdown_menu_rect, dropdown_option_rect,
             tooltip_for_control,
         },
         state::FlyoutState,
@@ -257,7 +257,7 @@ fn format_status_capsule_tooltip(
         ArtworkStatus::Resolved(provider) => {
             Cow::Owned(format!("Artwork: {}", provider.short_badge()))
         }
-        ArtworkStatus::NoProvidersEnabled => Cow::Borrowed("Artwork: All providers off"),
+        ArtworkStatus::NoProvidersEnabled => Cow::Borrowed("Artwork: No provider ready"),
         ArtworkStatus::NotFound => Cow::Borrowed("Artwork: Not found"),
         ArtworkStatus::Error => Cow::Borrowed("Artwork: Lookup error"),
     };
@@ -1149,19 +1149,33 @@ impl FlyoutState {
                 control: ControlId::CountryInput,
             },
         );
-        draw_input_row(
-            &ctx,
-            &TextInputView {
-                row_top: ROW_DISCORD_APP_ID_TOP,
-                input_left: DISCORD_APP_ID_INPUT_LEFT,
-                label: w!("Discord App ID"),
-                text: &self.discord_app_id_state.text,
-                placeholder: "Default (TIDAL)",
-                editing: self.discord_app_id_state.focused,
-                is_valid: config::is_valid_discord_app_id(&self.discord_app_id_state.text),
-                control: ControlId::DiscordAppIdInput,
-            },
-        );
+        for input in &self.text_inputs {
+            let (label, placeholder) = match input.kind {
+                TextInputKind::DiscordAppId => (w!("Discord App ID"), "Default (TIDAL)"),
+                TextInputKind::TidalClientId => (w!("TIDAL Client ID"), "Not set"),
+                TextInputKind::TidalClientSecret => (
+                    w!("TIDAL Client Secret"),
+                    if self.config.tidal_client_secret.is_some() {
+                        "Saved"
+                    } else {
+                        "Not set"
+                    },
+                ),
+            };
+            draw_input_row(
+                &ctx,
+                &TextInputView {
+                    row_top: input.kind.row_top(),
+                    input_left: TEXT_INPUT_LEFT,
+                    label,
+                    text: &input.display_text(),
+                    placeholder,
+                    editing: input.focused,
+                    is_valid: input.is_valid(),
+                    control: ControlId::TextInput(input.kind),
+                },
+            );
+        }
         draw_toggle_row(
             &ctx,
             ROW_DIAGNOSTICS_TOP,
@@ -1276,6 +1290,24 @@ impl FlyoutState {
                         bottom: row_bottom,
                     },
                     &resources.brush_turquoise,
+                );
+            }
+
+            if rule.provider == ArtworkProvider::Tidal
+                && rule.enabled
+                && !self.config.has_tidal_credentials()
+            {
+                draw_text_wide(
+                    target,
+                    w!("No key"),
+                    &self.formats.capsule,
+                    D2D_RECT_F {
+                        left: 184.0,
+                        top: row_top,
+                        right: 232.0,
+                        bottom: row_bottom,
+                    },
+                    &resources.brush_amber,
                 );
             }
 

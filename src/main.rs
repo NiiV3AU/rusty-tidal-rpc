@@ -259,7 +259,7 @@ fn main() -> Result<()> {
 
 fn log_startup(config: &config::AppConfig) {
     let providers: Vec<&str> = config
-        .enabled_providers()
+        .usable_providers()
         .into_iter()
         .map(config::ArtworkProvider::short_badge)
         .collect();

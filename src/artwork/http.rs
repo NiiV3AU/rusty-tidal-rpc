@@ -1,7 +1,7 @@
 use std::{
     cell::UnsafeCell,
     ffi::c_void,
-    fmt::Write as _,
+    fmt::{self, Write as _},
     mem::size_of,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -18,7 +18,8 @@ use windows::{
             WINHTTP_CALLBACK_STATUS_READ_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
             WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, WINHTTP_FLAG_ASYNC, WINHTTP_FLAG_SECURE,
             WINHTTP_OPTION_CONTEXT_VALUE, WINHTTP_OPTION_REDIRECT_POLICY,
-            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_FLAG_NUMBER,
             WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
             WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
             WinHttpSendRequest, WinHttpSetOption, WinHttpSetStatusCallback, WinHttpSetTimeouts,
@@ -40,6 +41,29 @@ const CALLBACK_NOTIFICATIONS: u32 = WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE
     | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
     | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
 pub(crate) const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
+
+#[derive(Debug)]
+pub(crate) struct HttpStatusError {
+    host: String,
+    pub(crate) status: u32,
+}
+
+impl fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HTTP {} returned status {}", self.host, self.status)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HttpRequest<'a> {
+    pub(crate) url: &'a str,
+    pub(crate) query: &'a [(&'a str, &'a str)],
+    pub(crate) headers: &'a [(&'a str, &'a str)],
+    /// Sent as a form with POST. `WinHTTP` reads it asynchronously, so it has to be static.
+    pub(crate) form: Option<&'static str>,
+}
 
 #[derive(Debug)]
 struct WinHttpHandle(*mut c_void);
@@ -270,16 +294,22 @@ impl<'a> ActiveRequest<'a> {
         self.handle.0
     }
 
-    fn send(&self, headers: &[u16], is_cancelled: &dyn Fn() -> bool) -> Result<()> {
-        // SAFETY: The handle is open, `headers` holds UTF-16 code units, and the context value is
-        // the one already registered for this handle.
+    fn send(
+        &self,
+        headers: &[u16],
+        body: &'static [u8],
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        let body_len = u32::try_from(body.len())?;
+        // SAFETY: The handle is open, `headers` holds UTF-16 code units, `body` is never freed,
+        // and the context value is the one already registered for this handle.
         unsafe {
             WinHttpSendRequest(
                 self.as_ptr(),
                 (!headers.is_empty()).then_some(headers),
-                None,
-                0,
-                0,
+                (!body.is_empty()).then_some(body.as_ptr().cast()),
+                body_len,
+                body_len,
                 Arc::as_ptr(&self.context) as usize,
             )
         }?;
@@ -290,6 +320,24 @@ impl<'a> ActiveRequest<'a> {
         // SAFETY: The request was sent completely.
         unsafe { WinHttpReceiveResponse(self.as_ptr(), core::ptr::null_mut()) }?;
         self.expect(Completion::HeadersAvailable, is_cancelled)
+    }
+
+    fn status_code(&self) -> Result<u32> {
+        let mut status_code: u32 = 0;
+        let mut status_len = u32::try_from(size_of::<u32>()).unwrap_or(4);
+        // SAFETY: The request has received headers; `status_code` is a 4-byte integer buffer.
+        unsafe {
+            WinHttpQueryHeaders(
+                self.as_ptr(),
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&raw mut status_code).cast::<c_void>()),
+                &raw mut status_len,
+                core::ptr::null_mut(),
+            )
+        }
+        .context("WinHttpQueryHeaders(STATUS_CODE) failed")?;
+        Ok(status_code)
     }
 
     /// Reads the next chunk of the response body into `body` and returns its length.
@@ -535,15 +583,28 @@ impl WinHttpClient {
         cancel: &ActiveHttpCancel,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<T> {
-        let bytes = self.get_bytes(url, query, headers, cancel, is_cancelled)?;
+        let request = HttpRequest {
+            url,
+            query,
+            headers,
+            form: None,
+        };
+        self.fetch_json(&request, cancel, is_cancelled)
+    }
+
+    pub(crate) fn fetch_json<T: DeserializeOwned>(
+        &self,
+        request: &HttpRequest<'_>,
+        cancel: &ActiveHttpCancel,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<T> {
+        let bytes = self.fetch(request, cancel, is_cancelled)?;
         serde_json::from_slice(&bytes).context("Failed to parse JSON response body")
     }
 
-    pub(crate) fn get_bytes(
+    fn fetch(
         &self,
-        url: &str,
-        query: &[(&str, &str)],
-        headers: &[(&str, &str)],
+        spec: &HttpRequest<'_>,
         cancel: &ActiveHttpCancel,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<u8>> {
@@ -551,9 +612,9 @@ impl WinHttpClient {
             anyhow::bail!("HTTP request cancelled");
         }
 
-        let parsed = parse_https_url(url)?;
-        let full_path = build_request_path(&parsed.path_and_query, query);
-        let formatted_headers = format_headers(headers)?;
+        let parsed = parse_https_url(spec.url)?;
+        let full_path = build_request_path(&parsed.path_and_query, spec.query);
+        let formatted_headers = format_headers(spec.headers)?;
 
         let host_wide = to_wide_null(&parsed.host);
         // SAFETY: `self.session.0` is a valid session handle and `host_wide` is null-terminated.
@@ -580,7 +641,11 @@ impl WinHttpClient {
         let raw_request = unsafe {
             WinHttpOpenRequest(
                 connect.0,
-                w!("GET"),
+                if spec.form.is_some() {
+                    w!("POST")
+                } else {
+                    w!("GET")
+                },
                 PCWSTR::from_raw(path_wide.as_ptr()),
                 PCWSTR::null(),
                 PCWSTR::null(),
@@ -607,7 +672,16 @@ impl WinHttpClient {
         }
         .context("WinHttpSetTimeouts failed")?;
 
-        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        // Following a redirect would pass the credentials on to the new address.
+        let carries_credentials = spec
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        let redirect_policy = if carries_credentials {
+            WINHTTP_OPTION_REDIRECT_POLICY_NEVER
+        } else {
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+        };
         // SAFETY: `req` is valid and `redirect_policy` is a 4-byte DWORD value.
         unsafe {
             WinHttpSetOption(
@@ -620,29 +694,23 @@ impl WinHttpClient {
 
         let headers_wide: Vec<u16> = formatted_headers.encode_utf16().collect();
         request
-            .send(&headers_wide, is_cancelled)
+            .send(
+                &headers_wide,
+                spec.form.unwrap_or_default().as_bytes(),
+                is_cancelled,
+            )
             .with_context(|| format!("Sending the request to {} failed", parsed.host))?;
         request
             .receive_headers(is_cancelled)
             .with_context(|| format!("Receiving the response from {} failed", parsed.host))?;
 
-        let mut status_code: u32 = 0;
-        let mut status_len = u32::try_from(size_of::<u32>()).unwrap_or(4);
-        // SAFETY: `req` has received headers; `status_code` is a 4-byte integer buffer.
-        unsafe {
-            WinHttpQueryHeaders(
-                req,
-                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                PCWSTR::null(),
-                Some((&raw mut status_code).cast::<c_void>()),
-                &raw mut status_len,
-                core::ptr::null_mut(),
-            )
-        }
-        .context("WinHttpQueryHeaders(STATUS_CODE) failed")?;
-
-        if !(200..300).contains(&status_code) {
-            anyhow::bail!("HTTP {} returned status {status_code}", parsed.host);
+        let status = request.status_code()?;
+        if !(200..300).contains(&status) {
+            return Err(HttpStatusError {
+                host: parsed.host,
+                status,
+            }
+            .into());
         }
 
         read_response_body(&request, &parsed.host, is_cancelled)
@@ -675,6 +743,15 @@ mod tests {
     use std::{net::TcpListener, thread};
 
     use super::*;
+
+    const fn get_request(url: &str) -> HttpRequest<'_> {
+        HttpRequest {
+            url,
+            query: &[],
+            headers: &[],
+            form: None,
+        }
+    }
 
     #[test]
     fn parse_https_url_accepts_standard_and_custom_ports() {
@@ -752,12 +829,9 @@ mod tests {
 
     #[test]
     fn format_headers_builds_crlf_block_and_blocks_injection() {
-        let formatted = format_headers(&[("x-tidal-token", "CzET4vdadNUFQ5JU")])
-            .expect("valid headers should format");
-        assert_eq!(
-            formatted,
-            "x-tidal-token: CzET4vdadNUFQ5JU\r\nAccept: application/json\r\n"
-        );
+        let formatted =
+            format_headers(&[("X-Test", "value")]).expect("valid headers should format");
+        assert_eq!(formatted, "X-Test: value\r\nAccept: application/json\r\n");
 
         let custom_accept = format_headers(&[("Accept", "application/vnd.api+json")])
             .expect("custom accept should not duplicate Accept");
@@ -788,7 +862,7 @@ mod tests {
 
         let request = {
             let cancel = cancel.clone();
-            thread::spawn(move || client.get_bytes(&url, &[], &[], &cancel, &|| false))
+            thread::spawn(move || client.fetch(&get_request(&url), &cancel, &|| false))
         };
         let (_silent_connection, _) = listener.accept().expect("client should connect");
         let context = cancel
@@ -827,7 +901,11 @@ mod tests {
         let cancel = ActiveHttpCancel::new();
 
         let error = client
-            .get_bytes(&format!("https://{address}/"), &[], &[], &cancel, &|| false)
+            .fetch(
+                &get_request(&format!("https://{address}/")),
+                &cancel,
+                &|| false,
+            )
             .expect_err("connection should be refused");
 
         assert!(!format!("{error:#}").contains("cancelled"), "{error:#}");

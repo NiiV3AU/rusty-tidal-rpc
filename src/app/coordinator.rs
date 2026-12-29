@@ -161,7 +161,7 @@ fn compute_artwork_status(
     if let Some(provider) = current_provider {
         return ArtworkStatus::Resolved(provider);
     }
-    if config.enabled_providers().is_empty() {
+    if config.usable_providers().is_empty() {
         return ArtworkStatus::NoProvidersEnabled;
     }
     if inflight_artwork.is_some() {
@@ -283,6 +283,7 @@ struct CoordinatorState<N: UiNotifier> {
     current_provider: Option<ArtworkProvider>,
     inflight_artwork: Option<TrackKey>,
     last_artwork_error: Option<TrackKey>,
+    last_artwork_error_message: String,
     holdover_since: Option<Instant>,
     paused_since: Option<Instant>,
     consecutive_media_errors: u32,
@@ -358,7 +359,7 @@ impl<N: UiNotifier> CoordinatorState<N> {
                 }
             }
             CacheLookup::Miss => {
-                let providers = self.config.enabled_providers();
+                let providers = self.config.usable_providers();
                 if providers.is_empty() {
                     self.artwork_worker.cancel_inflight();
                     track.artwork_url = None;
@@ -387,6 +388,7 @@ impl<N: UiNotifier> CoordinatorState<N> {
                         generation: self.config_generation,
                         country_code: self.config.custom_country_code.clone(),
                         providers,
+                        tidal_credentials: self.config.tidal_credentials(),
                     });
                     if sent {
                         diagnostics::log_info(
@@ -495,7 +497,7 @@ impl<N: UiNotifier> CoordinatorState<N> {
                 self.discord.publish(track, &self.config);
                 if self.discord.is_connected() {
                     let note = (artwork_status == ArtworkStatus::Error)
-                        .then(|| "Artwork lookup failed; showing text presence".to_owned());
+                        .then(|| self.last_artwork_error_message.clone());
                     (DiscordConnectionState::Connected, note)
                 } else {
                     (
@@ -564,20 +566,22 @@ impl<N: UiNotifier> CoordinatorState<N> {
             diagnostics::log_info(
                 "config",
                 &format!(
-                    "Config updated (presence={}, pause={:?}, links={:?}, status={:?}, country={}, custom_app_id={}, diag={})",
+                    "Config updated (presence={}, pause={:?}, links={:?}, status={:?}, country={}, custom_app_id={}, tidal_credentials={}, diag={})",
                     new_config.presence_enabled,
                     new_config.pause_behavior,
                     new_config.track_link_mode(),
                     new_config.status_display,
                     new_config.custom_country_code.as_deref().unwrap_or("auto"),
                     new_config.discord_app_id.is_some(),
+                    new_config.has_tidal_credentials(),
                     new_config.diagnostic_logging,
                 ),
             );
         }
         let artwork_settings_changed = self.config.custom_country_code
             != new_config.custom_country_code
-            || self.config.artwork_providers != new_config.artwork_providers;
+            || self.config.artwork_providers != new_config.artwork_providers
+            || self.config.tidal_credentials() != new_config.tidal_credentials();
         let presence_toggled_on = !self.config.presence_enabled && new_config.presence_enabled;
 
         self.config = new_config;
@@ -601,7 +605,7 @@ impl<N: UiNotifier> CoordinatorState<N> {
             self.inflight_artwork = None;
             self.last_artwork_error = None;
             if let Some(mut track) = self.current_track.take() {
-                let preserve = if self.config.enabled_providers().is_empty() {
+                let preserve = if self.config.usable_providers().is_empty() {
                     self.current_provider = None;
                     None
                 } else {
@@ -638,10 +642,8 @@ impl<N: UiNotifier> CoordinatorState<N> {
             self.inflight_artwork = None;
         }
         if result.url.is_none() && result.error.is_some() {
-            if let Some(err) = &result.error {
-                diagnostics::log_warn("artwork", err);
-            }
             self.last_artwork_error = Some(result.key.clone());
+            self.last_artwork_error_message = result.error.unwrap_or_default();
         } else {
             if let Some(provider) = result.provider
                 && result.url.is_some()
@@ -818,6 +820,7 @@ pub(crate) fn run_rpc<N: UiNotifier>(
         current_provider: None,
         inflight_artwork: None,
         last_artwork_error: None,
+        last_artwork_error_message: String::new(),
         holdover_since: None,
         paused_since: None,
         consecutive_media_errors: 0,
@@ -951,7 +954,10 @@ mod tests {
     use std::sync::mpsc::channel;
 
     use super::*;
-    use crate::{artwork::providers::ArtworkLookupOutcome, config::ProviderRule};
+    use crate::{
+        artwork::providers::ArtworkLookupOutcome,
+        config::{ProviderRule, Secret},
+    };
 
     fn sample_track(state: PlaybackState) -> Track {
         Track {
@@ -1004,6 +1010,7 @@ mod tests {
             current_provider: None,
             inflight_artwork: None,
             last_artwork_error: None,
+            last_artwork_error_message: String::new(),
             holdover_since: None,
             paused_since: None,
             consecutive_media_errors: 0,
@@ -1064,6 +1071,46 @@ mod tests {
 
         assert_eq!(harness.artwork_url(), Some("https://example.com/cover.jpg"));
         assert_eq!(harness.state.inflight_artwork, None);
+    }
+
+    #[test]
+    fn new_tidal_credentials_restart_the_lookup() {
+        let mut harness = harness();
+        let first = harness.start_lookup();
+        assert!(!first.providers.contains(&ArtworkProvider::Tidal));
+
+        let config = AppConfig {
+            tidal_client_id: Some("client-id-1234".to_owned()),
+            tidal_client_secret: Some(Secret::new("top-secret-value")),
+            ..harness.state.config.clone()
+        };
+        harness.update_config(config.clone());
+
+        let second = harness.next_lookup();
+        assert_eq!(second.providers.first(), Some(&ArtworkProvider::Tidal));
+        assert_eq!(second.tidal_credentials, config.tidal_credentials());
+    }
+
+    #[test]
+    fn failed_lookup_shows_the_reason() {
+        let mut harness = harness();
+        let request = harness.start_lookup();
+        harness.state.handle_artwork_resolved(
+            ArtworkResult {
+                key: request.key.clone(),
+                url: None,
+                track_url: None,
+                provider: None,
+                generation: request.generation,
+                error: Some("TIDAL lookup failed".to_owned()),
+            },
+            &mut false,
+        );
+        assert_eq!(harness.state.last_artwork_error, Some(request.key));
+        assert_eq!(
+            harness.state.last_artwork_error_message,
+            "TIDAL lookup failed"
+        );
     }
 
     #[test]

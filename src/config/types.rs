@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::config::{Secret, secret};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ArtworkProvider {
@@ -180,7 +182,17 @@ pub(crate) struct AppConfig {
     pub(crate) link_track_metadata: bool,
     pub(crate) show_timestamps: bool,
     pub(crate) discord_app_id: Option<String>,
+    pub(crate) tidal_client_id: Option<String>,
+    #[serde(with = "secret")]
+    pub(crate) tidal_client_secret: Option<Secret>,
     pub(crate) diagnostic_logging: bool,
+}
+
+/// Access to the official TIDAL API, issued by developer.tidal.com.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TidalCredentials {
+    pub(crate) client_id: String,
+    pub(crate) client_secret: Secret,
 }
 
 impl Default for AppConfig {
@@ -208,6 +220,8 @@ impl Default for AppConfig {
             link_track_metadata: false,
             show_timestamps: true,
             discord_app_id: None,
+            tidal_client_id: None,
+            tidal_client_secret: None,
             diagnostic_logging: false,
         }
     }
@@ -224,6 +238,19 @@ pub(crate) fn is_valid_discord_app_id(id: &str) -> bool {
     (17..=20).contains(&trimmed.len()) && trimmed.chars().all(|c| c.is_ascii_digit())
 }
 
+pub(crate) const MAX_TIDAL_CREDENTIAL_LEN: usize = 256;
+const MIN_TIDAL_CREDENTIAL_LEN: usize = 8;
+
+pub(crate) fn is_valid_tidal_client_secret(secret: &str) -> bool {
+    (MIN_TIDAL_CREDENTIAL_LEN..=MAX_TIDAL_CREDENTIAL_LEN).contains(&secret.len())
+        && secret.chars().all(|c| c.is_ascii_graphic())
+}
+
+/// HTTP Basic authentication separates ID and secret with a colon, so the ID cannot contain one.
+pub(crate) fn is_valid_tidal_client_id(id: &str) -> bool {
+    is_valid_tidal_client_secret(id) && !id.contains(':')
+}
+
 impl AppConfig {
     pub(crate) fn sanitized(mut self) -> Self {
         self.custom_country_code = self
@@ -235,6 +262,15 @@ impl AppConfig {
             .discord_app_id
             .map(|id| id.trim().to_owned())
             .filter(|id| is_valid_discord_app_id(id));
+
+        self.tidal_client_id = self
+            .tidal_client_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| is_valid_tidal_client_id(id));
+
+        self.tidal_client_secret = self
+            .tidal_client_secret
+            .filter(|secret| is_valid_tidal_client_secret(secret.expose()));
 
         self.pause_behavior = self.pause_behavior.sanitized();
 
@@ -257,12 +293,25 @@ impl AppConfig {
         self
     }
 
-    pub(crate) fn enabled_providers(&self) -> Vec<ArtworkProvider> {
+    /// Enabled providers in priority order, without TIDAL while its credentials are missing.
+    pub(crate) fn usable_providers(&self) -> Vec<ArtworkProvider> {
         self.artwork_providers
             .iter()
             .filter(|rule| rule.enabled)
             .map(|rule| rule.provider)
+            .filter(|&provider| provider != ArtworkProvider::Tidal || self.has_tidal_credentials())
             .collect()
+    }
+
+    pub(crate) const fn has_tidal_credentials(&self) -> bool {
+        self.tidal_client_id.is_some() && self.tidal_client_secret.is_some()
+    }
+
+    pub(crate) fn tidal_credentials(&self) -> Option<TidalCredentials> {
+        Some(TidalCredentials {
+            client_id: self.tidal_client_id.clone()?,
+            client_secret: self.tidal_client_secret.clone()?,
+        })
     }
 
     pub(crate) const fn swap_providers(&mut self, idx_a: usize, idx_b: usize) {
@@ -303,6 +352,59 @@ mod tests {
         assert!(!is_valid_discord_app_id(""));
         assert!(!is_valid_discord_app_id("12345"));
         assert!(!is_valid_discord_app_id("58445885873140531a"));
+    }
+
+    #[test]
+    fn tidal_credential_validation() {
+        assert!(is_valid_tidal_client_id("AbCdEfGh12345678"));
+        assert!(!is_valid_tidal_client_id("short"));
+        assert!(!is_valid_tidal_client_id("with:colon123"));
+        assert!(is_valid_tidal_client_secret("abc+/def:1234567890="));
+        assert!(!is_valid_tidal_client_secret("with space 1234"));
+        assert!(!is_valid_tidal_client_secret(
+            &"a".repeat(MAX_TIDAL_CREDENTIAL_LEN + 1)
+        ));
+    }
+
+    #[test]
+    fn tidal_secret_is_stored_encrypted() {
+        let cfg = AppConfig {
+            tidal_client_id: Some("client-id-1234".to_owned()),
+            tidal_client_secret: Some(Secret::new("top-secret-value")),
+            ..AppConfig::default()
+        };
+        let json = serde_json::to_string(&cfg).expect("config serializes");
+        assert!(!json.contains("top-secret-value"));
+        let loaded: AppConfig = serde_json::from_str(&json).expect("config parses");
+        assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn unreadable_tidal_secret_keeps_other_settings() {
+        for stored in ["\"00ff\"", "\"plain text\"", "null", "42"] {
+            let json = format!(r#"{{"show_timestamps":false,"tidal_client_secret":{stored}}}"#);
+            let cfg: AppConfig = serde_json::from_str(&json).expect("config parses");
+            assert_eq!(cfg.tidal_client_secret, None);
+            assert!(!cfg.show_timestamps);
+        }
+    }
+
+    #[test]
+    fn tidal_is_only_usable_with_complete_credentials() {
+        let mut cfg = AppConfig::default();
+        let fallbacks = vec![ArtworkProvider::Deezer, ArtworkProvider::Itunes];
+        assert_eq!(cfg.usable_providers(), fallbacks);
+
+        cfg.tidal_client_id = Some("client-id-1234".to_owned());
+        assert_eq!(cfg.usable_providers(), fallbacks);
+        assert_eq!(cfg.tidal_credentials(), None);
+
+        cfg.tidal_client_secret = Some(Secret::new("top-secret-value"));
+        assert_eq!(
+            cfg.usable_providers().first(),
+            Some(&ArtworkProvider::Tidal)
+        );
+        assert!(cfg.tidal_credentials().is_some());
     }
 
     #[test]
@@ -382,7 +484,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.artwork_providers[0].enabled = false;
         assert_eq!(
-            cfg.enabled_providers(),
+            cfg.usable_providers(),
             vec![ArtworkProvider::Deezer, ArtworkProvider::Itunes]
         );
 

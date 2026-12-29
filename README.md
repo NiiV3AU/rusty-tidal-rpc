@@ -13,7 +13,7 @@ A lightweight, native Win32 & Direct2D Discord Rich Presence tray utility for th
   - **Native Win32 System Tray (`Shell_NotifyIconW`)**: Dynamic status indicator badges (Playing / Paused / Disconnected / Disabled / Idle), `TaskbarCreated` Explorer-restart recovery, taskbar light/dark theme adaptation, and a native right-click context menu.
   - **Direct2D + DirectWrite Flyout UI**: Hardware-accelerated settings flyout supporting keyboard navigation (`Tab`, `Shift+Tab`, `Enter`, `Space`, `Esc`) and DPI-aware multi-monitor clamping.
 - **Multi-Provider Artwork & Direct Track Links**:
-  1. **TIDAL Catalog Search** (Primary, with WinRT/user region detection and `1280x1280` cover URLs + direct `tidal.com/browse/track/{id}` links)
+  1. **TIDAL Catalog Search** (Primary, through the official TIDAL API with WinRT/user region detection, covers up to `1280x1280`, and direct track links; needs [your own API credentials](#tidal-api-credentials-optional))
   2. **Deezer API** (Secondary token-free fallback, `1000x1000` covers)
   3. **Apple Music / iTunes API** (Tertiary fallback)
   - Includes same-album cover reuse across tracks and a bounded 7-day disk cache under `%LOCALAPPDATA%\rusty-tidal-rpc\artwork-cache.json`.
@@ -67,6 +67,15 @@ Left-click the tray icon to open the settings flyout, or right-click for quick a
 
 ## Configuration
 
+### TIDAL API Credentials (Optional)
+TIDAL covers and direct track links come from the official TIDAL API, which requires a Client ID and Client Secret. Without them, covers come from Deezer and Apple Music, and links open a TIDAL search instead of the track.
+
+1. Log in to the [TIDAL developer dashboard](https://developer.tidal.com/dashboard) with your TIDAL account and create an app.
+2. Copy the **Client ID** and **Client Secret** from the app's *Overview* tab. The catalog search needs no scopes and no redirect URI.
+3. Paste both into the settings flyout (`Ctrl+V`) and confirm each with `Enter`.
+
+The Client Secret is stored encrypted for your Windows user (DPAPI) and is never shown again. To remove it, select the field, press `Del`, then `Enter`. TIDAL's [Developer Terms](https://developer.tidal.com/documentation/guidelines/guidelines-developer-terms) apply to your credentials and allow non-commercial use only.
+
 ### Custom Discord Application ID (Optional)
 Out of the box, `rusty-tidal-rpc` works zero-config using the built-in TIDAL Discord Application ID (`584458858731405315`). This ID comes from the original upstream project and is not controlled by this fork, so its name or images may change or stop working. Set your own ID if you depend on it.
 For custom branding/assets in Discord Developer Portal (`tidal`, `play`, `pause`), you can either:
@@ -96,10 +105,7 @@ Layered acyclic module graph (`src/`):
 - **Music catalogs**: To find cover art and track links, title, artist, and album are sent to the enabled providers (TIDAL, Deezer, Apple Music). TIDAL and Apple Music also receive a two-letter country code, taken from your Windows region or your setting.
 - **Discord**: The local Discord client receives title, artist, album, playback state, cover art and track links, and, unless timestamps are turned off, the start and end time of the track. While paused, the paused position is included in the status text. Discord shows this to other users according to your Discord privacy settings.
 - **Local only**: Settings, the artwork cache, and diagnostic logs stay on your PC. There is no telemetry.
-
-### Third-Party Access
-
-The TIDAL catalog search uses an unofficial web client token that has been public in the upstream project since 2020. It was not issued for this project, and TIDAL can revoke it at any time. Covers then come from Deezer or Apple Music, and links open a TIDAL search instead of the track. You can turn off the TIDAL provider in the settings flyout.
+- **TIDAL credentials**: Your Client ID and Client Secret are only sent to TIDAL's login server (`auth.tidal.com`) to obtain access tokens, which are kept in memory.
 
 ---
 

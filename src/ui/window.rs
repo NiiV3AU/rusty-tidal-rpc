@@ -59,26 +59,28 @@ use windows::{
 };
 
 use crate::{
-    config::{self, AppConfig, PauseBehavior, StatusDisplayMode, TrackLinkMode},
+    config::{self, AppConfig, PauseBehavior, Secret, StatusDisplayMode, TrackLinkMode},
     model::{AppEvent, PlaybackState, UiNotifier, UiStatusSnapshot},
     platform::{
         branding::{FLYOUT_WINDOW_CLASS, FLYOUT_WINDOW_TITLE},
-        diagnostics,
+        clipboard, diagnostics,
     },
     ui::{
         layout::{
-            ControlId, CursorKind, DropdownKind, HEIGHT, WIDTH, compute_clamped_dpi_rect,
-            compute_flyout_position, cursor_kind_for_control, hit_test, is_point_in_tray_rect,
-            next_focus_control,
+            ControlId, CursorKind, DropdownKind, HEIGHT, TextInputKind, WIDTH,
+            compute_clamped_dpi_rect, compute_flyout_position, cursor_kind_for_control, hit_test,
+            is_point_in_tray_rect, next_focus_control,
         },
         state::{
-            CountryInputStateMachine, DiscordAppIdInputState, FlyoutState, ShowFlyoutAt,
-            ToggleAnimations, WindowAction,
+            CountryInputStateMachine, FlyoutState, ShowFlyoutAt, TextInputState, ToggleAnimations,
+            WindowAction,
         },
         theme::{CachedGeometries, TextFormats},
     },
 };
 
+/// Character that Windows sends with `WM_CHAR` for Ctrl+V.
+const CTRL_V: char = '\x16';
 pub(crate) const WM_APP_TRAY_CLICK: u32 = WM_APP + 1;
 pub(crate) const WM_APP_STATE_CHANGED: u32 = WM_APP + 2;
 pub(crate) const WM_APP_THEME_CHANGED: u32 = WM_APP + 3;
@@ -138,6 +140,18 @@ pub(crate) fn get_tray_rect() -> (i32, i32, i32, i32) {
     tray_rect_lock().lock().map_or((0, 0, 0, 0), |guard| *guard)
 }
 
+fn stored_text(config: &AppConfig, kind: TextInputKind) -> Option<&str> {
+    match kind {
+        TextInputKind::DiscordAppId => config.discord_app_id.as_deref(),
+        TextInputKind::TidalClientId => config.tidal_client_id.as_deref(),
+        TextInputKind::TidalClientSecret => config.tidal_client_secret.as_ref().map(Secret::expose),
+    }
+}
+
+fn text_inputs_for(config: &AppConfig) -> [TextInputState; 3] {
+    TextInputKind::ALL.map(|kind| TextInputState::new(kind, stored_text(config, kind)))
+}
+
 impl FlyoutState {
     const fn cursor_for_control(&self, control: Option<ControlId>) -> HCURSOR {
         match cursor_kind_for_control(control) {
@@ -148,8 +162,12 @@ impl FlyoutState {
         }
     }
 
-    const fn is_text_editing(&self) -> bool {
-        self.country_state.focused || self.discord_app_id_state.focused
+    fn is_text_editing(&self) -> bool {
+        self.active_text_input_control().is_some()
+    }
+
+    fn active_text_input(&mut self) -> Option<&mut TextInputState> {
+        self.text_inputs.iter_mut().find(|input| input.focused)
     }
 
     fn invalidate(&self) {
@@ -218,14 +236,23 @@ impl FlyoutState {
         self.invalidate();
     }
 
-    fn finalize_discord_app_id_input(&mut self) {
-        if let Some(new_app_id) = self
-            .discord_app_id_state
-            .on_finalize(self.config.discord_app_id.as_deref())
-            && self.config.discord_app_id != new_app_id
-        {
-            self.config.discord_app_id = new_app_id;
-            self.save_and_broadcast_config(Some(ControlId::DiscordAppIdInput));
+    fn finalize_text_input(&mut self) {
+        let config = &mut self.config;
+        if let Some(input) = self.text_inputs.iter_mut().find(|input| input.focused) {
+            let kind = input.kind;
+            let stored = stored_text(config, kind).map(str::to_owned);
+            if let Some(value) = input.on_finalize(stored.as_deref())
+                && value != stored
+            {
+                match kind {
+                    TextInputKind::DiscordAppId => config.discord_app_id = value,
+                    TextInputKind::TidalClientId => config.tidal_client_id = value,
+                    TextInputKind::TidalClientSecret => {
+                        config.tidal_client_secret = value.map(Secret::new);
+                    }
+                }
+                self.save_and_broadcast_config(Some(ControlId::TextInput(kind)));
+            }
         }
         self.invalidate();
     }
@@ -234,9 +261,7 @@ impl FlyoutState {
         if self.country_state.focused {
             self.finalize_country_input();
         }
-        if self.discord_app_id_state.focused {
-            self.finalize_discord_app_id_input();
-        }
+        self.finalize_text_input();
         self.stop_cursor_blink();
     }
 
@@ -342,13 +367,20 @@ impl FlyoutState {
         self.save_and_broadcast_config(Some(kind.trigger_control()));
     }
 
-    const fn active_text_input_control(&self) -> Option<ControlId> {
+    fn active_text_input_control(&self) -> Option<ControlId> {
         if self.country_state.focused {
-            Some(ControlId::CountryInput)
-        } else if self.discord_app_id_state.focused {
-            Some(ControlId::DiscordAppIdInput)
-        } else {
-            None
+            return Some(ControlId::CountryInput);
+        }
+        self.text_inputs
+            .iter()
+            .find(|input| input.focused)
+            .map(|input| ControlId::TextInput(input.kind))
+    }
+
+    fn set_text_input_focus(&mut self, control: ControlId) {
+        self.country_state.focused = control == ControlId::CountryInput;
+        for input in &mut self.text_inputs {
+            input.focused = control == ControlId::TextInput(input.kind);
         }
     }
 
@@ -388,32 +420,14 @@ impl FlyoutState {
 
     fn focus_text_input(&mut self, control: ControlId, keyboard_focus: bool) -> bool {
         self.focused_control = keyboard_focus.then_some(control);
-        let already_editing = match control {
-            ControlId::CountryInput => {
-                if self.discord_app_id_state.focused {
-                    self.finalize_discord_app_id_input();
-                }
-                let was = self.country_state.focused;
-                self.country_state.focused = true;
-                was
-            }
-            ControlId::DiscordAppIdInput => {
-                if self.country_state.focused {
-                    self.finalize_country_input();
-                }
-                let was = self.discord_app_id_state.focused;
-                self.discord_app_id_state.focused = true;
-                was
-            }
-            _ => return false,
-        };
-        if already_editing {
-            false
-        } else {
-            self.start_cursor_blink();
-            self.invalidate();
-            true
+        if self.active_text_input_control() == Some(control) {
+            return false;
         }
+        self.finalize_active_inputs();
+        self.set_text_input_focus(control);
+        self.start_cursor_blink();
+        self.invalidate();
+        true
     }
 
     fn activate_control(
@@ -422,7 +436,7 @@ impl FlyoutState {
         from_keyboard: bool,
     ) -> Option<WindowAction> {
         match control {
-            ControlId::CountryInput | ControlId::DiscordAppIdInput => {
+            ControlId::CountryInput | ControlId::TextInput(_) => {
                 let focus_window = self.focus_text_input(control, from_keyboard);
                 return Some(WindowAction {
                     lresult: Some(LRESULT(0)),
@@ -662,8 +676,7 @@ impl FlyoutState {
                 self.last_error_control = None;
                 self.country_state =
                     CountryInputStateMachine::new(self.config.custom_country_code.as_deref());
-                self.discord_app_id_state =
-                    DiscordAppIdInputState::new(self.config.discord_app_id.as_deref());
+                self.text_inputs = text_inputs_for(&self.config);
                 self.anims
                     .sync_immediate(&self.config, self.autostart_enabled);
                 let _ = self.event_tx.send(AppEvent::MediaChanged);
@@ -907,7 +920,7 @@ impl FlyoutState {
 
                 if matches!(
                     clicked,
-                    Some(ControlId::CountryInput | ControlId::DiscordAppIdInput)
+                    Some(ControlId::CountryInput | ControlId::TextInput(_))
                 ) {
                     let cleared_tab_focus = self.focused_control.take().is_some();
                     if let Some(ctrl) = clicked
@@ -980,8 +993,8 @@ impl FlyoutState {
                         self.cursor_blink_start = Instant::now();
                         if self.country_state.focused {
                             let _ = self.country_state.on_backspace();
-                        } else if self.discord_app_id_state.focused {
-                            let _ = self.discord_app_id_state.on_backspace();
+                        } else if let Some(input) = self.active_text_input() {
+                            input.on_backspace();
                         }
                         self.invalidate();
                     }
@@ -990,12 +1003,20 @@ impl FlyoutState {
                         let _ = self.country_state.on_char(c);
                         self.invalidate();
                     }
-                    Some(c) if self.discord_app_id_state.focused && c.is_ascii_digit() => {
+                    Some(c) => {
                         self.cursor_blink_start = Instant::now();
-                        let _ = self.discord_app_id_state.on_char(c);
-                        self.invalidate();
+                        if let Some(input) = self.active_text_input() {
+                            if c == CTRL_V {
+                                if let Some(text) = clipboard::read_text(hwnd) {
+                                    input.on_paste(&text);
+                                }
+                            } else {
+                                input.on_char(c);
+                            }
+                            self.invalidate();
+                        }
                     }
-                    _ => {}
+                    None => {}
                 }
                 WindowAction {
                     lresult: Some(LRESULT(0)),
@@ -1013,12 +1034,8 @@ impl FlyoutState {
                     let next = next_focus_control(current_focus, shift_down);
                     self.focused_control = Some(next);
                     match next {
-                        ControlId::CountryInput => {
-                            self.country_state.focused = true;
-                            self.start_cursor_blink();
-                        }
-                        ControlId::DiscordAppIdInput => {
-                            self.discord_app_id_state.focused = true;
+                        ControlId::CountryInput | ControlId::TextInput(_) => {
+                            self.set_text_input_focus(next);
                             self.start_cursor_blink();
                         }
                         _ => {}
@@ -1040,11 +1057,10 @@ impl FlyoutState {
                             ..Default::default()
                         };
                     }
-                    if self.discord_app_id_state.focused {
-                        if self.discord_app_id_state.on_delete() {
-                            self.cursor_blink_start = Instant::now();
-                            self.invalidate();
-                        }
+                    if let Some(input) = self.active_text_input() {
+                        input.on_delete();
+                        self.cursor_blink_start = Instant::now();
+                        self.invalidate();
                         return WindowAction {
                             lresult: Some(LRESULT(0)),
                             ..Default::default()
@@ -1063,9 +1079,8 @@ impl FlyoutState {
                             ..Default::default()
                         };
                     }
-                    if self.discord_app_id_state.focused {
-                        self.discord_app_id_state
-                            .on_escape(self.config.discord_app_id.as_deref());
+                    if let Some(input) = self.text_inputs.iter_mut().find(|input| input.focused) {
+                        input.on_escape(stored_text(&self.config, input.kind));
                         self.stop_cursor_blink();
                         self.invalidate();
                         return WindowAction {
@@ -1141,8 +1156,8 @@ impl FlyoutState {
                             ..Default::default()
                         };
                     }
-                    if self.discord_app_id_state.focused {
-                        self.finalize_discord_app_id_input();
+                    if self.active_text_input().is_some() {
+                        self.finalize_text_input();
                         self.stop_cursor_blink();
                         return WindowAction {
                             lresult: Some(LRESULT(0)),
@@ -1361,8 +1376,7 @@ impl FlyoutWindow {
         let autostart_enabled = config::is_autostart_enabled();
         let country_state =
             CountryInputStateMachine::new(initial_config.custom_country_code.as_deref());
-        let discord_app_id_state =
-            DiscordAppIdInputState::new(initial_config.discord_app_id.as_deref());
+        let text_inputs = text_inputs_for(&initial_config);
         let anims = ToggleAnimations::new(&initial_config, autostart_enabled);
         let cursor_blink_start = Instant::now();
         let cursor_arrow = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
@@ -1389,7 +1403,7 @@ impl FlyoutWindow {
             dropdown_highlighted: 0,
             progress_timer_active: false,
             country_state,
-            discord_app_id_state,
+            text_inputs,
             cursor_blink_start,
             anims,
             cursor_arrow,

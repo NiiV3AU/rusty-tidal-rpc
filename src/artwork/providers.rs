@@ -10,20 +10,36 @@ use crate::{
             SearchResult, clean_title, high_resolution, match_score, primary_artist,
             score_candidate,
         },
+        tidal::TidalCatalog,
     },
-    config::{ArtworkProvider, is_valid_country_code},
-    model::{Track, is_valid_artwork_url, is_valid_track_url},
+    config::{ArtworkProvider, TidalCredentials, is_valid_country_code},
+    model::{ArtworkRequest, Track, is_valid_artwork_url},
     platform::{diagnostics, region::system_country_code},
 };
 
-const TIDAL_WEB_TOKEN: &str = "CzET4vdadNUFQ5JU";
+pub(crate) const MIN_MATCH_SCORE: u8 = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ArtworkLookupOutcome {
     pub(crate) url: Option<String>,
     pub(crate) track_url: Option<String>,
     pub(crate) provider: Option<ArtworkProvider>,
-    pub(crate) had_error: bool,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CoverMatch {
+    pub(crate) url: String,
+    pub(crate) track_url: Option<String>,
+}
+
+/// Everything that stays the same while one track is looked up.
+pub(crate) struct LookupScope<'a> {
+    pub(crate) track: &'a Track,
+    pub(crate) country: &'a str,
+    pub(crate) tidal_credentials: Option<&'a TidalCredentials>,
+    pub(crate) cancel: &'a ActiveHttpCancel,
+    pub(crate) is_cancelled: &'a dyn Fn() -> bool,
 }
 
 #[derive(Deserialize)]
@@ -61,85 +77,58 @@ struct DeezerAlbum {
     cover_big: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct TidalResponse {
-    tracks: Option<TidalTracks>,
-}
-
-#[derive(Deserialize)]
-struct TidalTracks {
-    #[serde(default)]
-    items: Vec<TidalTrack>,
-}
-
-#[derive(Deserialize)]
-struct TidalTrack {
-    #[serde(default)]
-    id: Option<u64>,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    artists: Vec<TidalArtist>,
-    album: Option<TidalAlbum>,
-}
-
-#[derive(Deserialize)]
-struct TidalArtist {
-    #[serde(default)]
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct TidalAlbum {
-    #[serde(default)]
-    title: String,
-    cover: Option<String>,
-}
-
 #[derive(Debug)]
 pub(crate) struct ArtworkResolver {
     client: WinHttpClient,
+    tidal: TidalCatalog,
 }
 
 impl ArtworkResolver {
     pub(crate) fn new() -> Result<Self> {
         Ok(Self {
             client: WinHttpClient::new()?,
+            tidal: TidalCatalog::default(),
         })
     }
 
-    pub(crate) fn lookup_with_config_cancellable(
+    pub(crate) fn lookup(
         &self,
         track: &Track,
-        country_override: Option<&str>,
-        providers: &[ArtworkProvider],
+        request: &ArtworkRequest,
         cancel: &ActiveHttpCancel,
         is_cancelled: &dyn Fn() -> bool,
     ) -> ArtworkLookupOutcome {
-        if is_cancelled() || providers.is_empty() {
+        if is_cancelled() || request.providers.is_empty() {
             return ArtworkLookupOutcome::default();
         }
 
-        let country = match country_override.filter(|c| is_valid_country_code(c)) {
-            Some(code) => code,
-            None => system_country_code(),
+        let country = request
+            .country_code
+            .as_deref()
+            .filter(|code| is_valid_country_code(code))
+            .unwrap_or_else(|| system_country_code());
+        let scope = LookupScope {
+            track,
+            country,
+            tidal_credentials: request.tidal_credentials.as_ref(),
+            cancel,
+            is_cancelled,
         };
-
         let terms = build_search_terms(track);
-        let mut any_error = false;
+        let mut first_error = None;
 
-        for &provider in providers {
+        for &provider in &request.providers {
             for term in &terms {
                 if is_cancelled() {
                     return ArtworkLookupOutcome::default();
                 }
-                match self.search_provider(provider, term, track, country, cancel, is_cancelled) {
-                    Ok(Some((url, track_url))) => {
+                match self.search_provider(provider, term, &scope) {
+                    Ok(Some(cover)) => {
                         return ArtworkLookupOutcome {
-                            url: Some(url),
-                            track_url,
+                            url: Some(cover.url),
+                            track_url: cover.track_url,
                             provider: Some(provider),
-                            had_error: false,
+                            error: None,
                         };
                     }
                     Ok(None) => {}
@@ -147,11 +136,10 @@ impl ArtworkResolver {
                         if is_cancelled() {
                             return ArtworkLookupOutcome::default();
                         }
-                        diagnostics::log_warn(
-                            "artwork",
-                            &format!("{} lookup failed: {error:#}", provider.short_badge()),
-                        );
-                        any_error = true;
+                        let message =
+                            format!("{} lookup failed: {error:#}", provider.short_badge());
+                        diagnostics::log_warn("artwork", &message);
+                        first_error.get_or_insert(message);
                         break;
                     }
                 }
@@ -159,10 +147,8 @@ impl ArtworkResolver {
         }
 
         ArtworkLookupOutcome {
-            url: None,
-            track_url: None,
-            provider: None,
-            had_error: any_error && !is_cancelled(),
+            error: first_error.filter(|_| !is_cancelled()),
+            ..ArtworkLookupOutcome::default()
         }
     }
 
@@ -170,84 +156,44 @@ impl ArtworkResolver {
         &self,
         provider: ArtworkProvider,
         term: &str,
-        track: &Track,
-        country_code: &str,
-        cancel: &ActiveHttpCancel,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<(String, Option<String>)>> {
+        scope: &LookupScope<'_>,
+    ) -> Result<Option<CoverMatch>> {
+        let cover_only = |url| CoverMatch {
+            url,
+            track_url: None,
+        };
         match provider {
-            ArtworkProvider::Tidal => {
-                self.search_tidal(term, track, country_code, cancel, is_cancelled)
-            }
-            ArtworkProvider::Deezer => Ok(self
-                .search_deezer(term, track, cancel, is_cancelled)?
-                .map(|url| (url, None))),
-            ArtworkProvider::Itunes => Ok(self
-                .search_itunes(term, track, country_code, cancel, is_cancelled)?
-                .map(|url| (url, None))),
+            ArtworkProvider::Tidal => self.tidal.search(&self.client, term, scope),
+            ArtworkProvider::Deezer => Ok(self.search_deezer(term, scope)?.map(cover_only)),
+            ArtworkProvider::Itunes => Ok(self.search_itunes(term, scope)?.map(cover_only)),
         }
     }
 
-    fn search_tidal(
-        &self,
-        term: &str,
-        track: &Track,
-        country_code: &str,
-        cancel: &ActiveHttpCancel,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<(String, Option<String>)>> {
-        let response: TidalResponse = self.client.get_json(
-            "https://api.tidal.com/v1/search",
-            &[
-                ("query", term),
-                ("limit", "5"),
-                ("countryCode", country_code),
-            ],
-            &[("x-tidal-token", TIDAL_WEB_TOKEN)],
-            cancel,
-            is_cancelled,
-        )?;
-        Ok(select_tidal_match(track, response))
-    }
-
-    fn search_deezer(
-        &self,
-        term: &str,
-        track: &Track,
-        cancel: &ActiveHttpCancel,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<String>> {
+    fn search_deezer(&self, term: &str, scope: &LookupScope<'_>) -> Result<Option<String>> {
         let response: DeezerResponse = self.client.get_json(
             "https://api.deezer.com/search",
             &[("q", term), ("limit", "10")],
             &[],
-            cancel,
-            is_cancelled,
+            scope.cancel,
+            scope.is_cancelled,
         )?;
-        Ok(select_deezer_match(track, response))
+        Ok(select_deezer_match(scope.track, response))
     }
 
-    fn search_itunes(
-        &self,
-        term: &str,
-        track: &Track,
-        country_code: &str,
-        cancel: &ActiveHttpCancel,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<String>> {
+    fn search_itunes(&self, term: &str, scope: &LookupScope<'_>) -> Result<Option<String>> {
         let response: SearchResponse = self.client.get_json(
             "https://itunes.apple.com/search",
             &[
                 ("term", term),
                 ("entity", "song"),
                 ("limit", "10"),
-                ("country", country_code),
+                ("country", scope.country),
             ],
             &[],
-            cancel,
-            is_cancelled,
+            scope.cancel,
+            scope.is_cancelled,
         )?;
-        Ok(select_itunes_match(track, response))
+        Ok(select_itunes_match(scope.track, response))
     }
 }
 
@@ -273,43 +219,6 @@ fn build_search_terms(track: &Track) -> Vec<String> {
     terms
 }
 
-fn select_tidal_match(track: &Track, response: TidalResponse) -> Option<(String, Option<String>)> {
-    let tracks = response.tracks?;
-    tracks
-        .items
-        .into_iter()
-        .filter_map(|candidate| {
-            let cand_artist = candidate
-                .artists
-                .iter()
-                .map(|a| a.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let cand_album = candidate.album.as_ref().map_or("", |a| a.title.as_str());
-            let score = score_candidate(track, &candidate.title, &cand_artist, cand_album);
-            let track_url = candidate
-                .id
-                .map(|id| format!("https://tidal.com/browse/track/{id}"))
-                .filter(|url| is_valid_track_url(url));
-            let cover = candidate
-                .album
-                .and_then(|a| a.cover)
-                .filter(|c| !c.trim().is_empty())
-                .map(|c| {
-                    format!(
-                        "https://resources.tidal.com/images/{}/1280x1280.jpg",
-                        c.trim().replace('-', "/")
-                    )
-                })
-                .filter(|url| is_valid_artwork_url(url));
-            cover.map(|url| (score, url, track_url))
-        })
-        .enumerate()
-        .filter(|(_, (score, _, _))| *score >= 8)
-        .max_by_key(|(idx, (score, _, _))| (*score, Reverse(*idx)))
-        .map(|(_, (_, url, track_url))| (url, track_url))
-}
-
 fn select_deezer_match(track: &Track, response: DeezerResponse) -> Option<String> {
     response
         .data
@@ -329,7 +238,7 @@ fn select_deezer_match(track: &Track, response: DeezerResponse) -> Option<String
             cover.map(|url| (score, url))
         })
         .enumerate()
-        .filter(|(_, (score, _))| *score >= 8)
+        .filter(|(_, (score, _))| *score >= MIN_MATCH_SCORE)
         .max_by_key(|(idx, (score, _))| (*score, Reverse(*idx)))
         .map(|(_, (_, url))| url)
 }
@@ -348,15 +257,13 @@ fn select_itunes_match(track: &Track, response: SearchResponse) -> Option<String
             cover.map(|url| (score, url))
         })
         .enumerate()
-        .filter(|(_, (score, _))| *score >= 8)
+        .filter(|(_, (score, _))| *score >= MIN_MATCH_SCORE)
         .max_by_key(|(idx, (score, _))| (*score, Reverse(*idx)))
         .map(|(_, (_, url))| url)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     use super::*;
     use crate::model::PlaybackState;
 
@@ -402,98 +309,57 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deserializes_and_selects_tidal_1280_and_track_url() {
-        let json = r#"{
-            "tracks": {
-                "items": [
-                    {
-                        "id": 274954321,
-                        "title": "gangster & efendi",
-                        "artists": [{ "name": "CANEY030" }, { "name": "Pashanim" }],
-                        "album": {
-                            "title": "gangster & efendi",
-                            "cover": "3f8773ae-8833-46c1-b3bd-ccf38df0e331"
-                        }
-                    }
-                ]
-            }
-        }"#;
-        let resp: TidalResponse = serde_json::from_str(json).expect("should parse");
-        let track = Track {
-            title: "gangster & efendi".into(),
-            artist: "CANEY030, Pashanim".into(),
-            album: "gangster & efendi".into(),
-            state: PlaybackState::Playing,
-            position_ms: 0,
-            duration_ms: 163_000,
-            timeline_updated_unix_ms: 0,
-            artwork_url: None,
-            listen_url: None,
-        };
-        let (cover_url, track_url) =
-            select_tidal_match(&track, resp).expect("tidal match should resolve");
-        assert_eq!(
-            cover_url,
-            "https://resources.tidal.com/images/3f8773ae/8833/46c1/b3bd/ccf38df0e331/1280x1280.jpg"
-        );
-        assert_eq!(
-            track_url.as_deref(),
-            Some("https://tidal.com/browse/track/274954321")
-        );
+    fn sample_request(providers: Vec<ArtworkProvider>) -> ArtworkRequest {
+        let track = sample_track();
+        ArtworkRequest {
+            key: track.key(),
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            generation: 0,
+            country_code: Some("US".to_owned()),
+            providers,
+            tidal_credentials: None,
+        }
     }
 
     #[test]
-    fn tidal_match_without_id_returns_none_track_url() {
-        let json = r#"{
-            "tracks": {
-                "items": [
-                    {
-                        "title": "Get Lucky",
-                        "artists": [{ "name": "Daft Punk" }],
-                        "album": {
-                            "title": "Random Access Memories",
-                            "cover": "3f8773ae-8833-46c1-b3bd-ccf38df0e331"
-                        }
-                    }
-                ]
-            }
-        }"#;
-        let resp: TidalResponse = serde_json::from_str(json).expect("should parse");
-        let (cover_url, track_url) =
-            select_tidal_match(&sample_track(), resp).expect("tidal match should resolve");
-        assert_eq!(
-            cover_url,
-            "https://resources.tidal.com/images/3f8773ae/8833/46c1/b3bd/ccf38df0e331/1280x1280.jpg"
-        );
-        assert_eq!(track_url, None);
-    }
-
-    #[test]
-    fn lookup_with_config_empty_providers_returns_none_immediately() {
+    fn lookup_without_providers_returns_none_immediately() {
         let resolver = ArtworkResolver::new().expect("resolver creation");
-        let tr = sample_track();
-        let cancel = ActiveHttpCancel::new();
-        let running = AtomicBool::new(true);
-        let res = resolver.lookup_with_config_cancellable(&tr, None, &[], &cancel, &|| {
-            !running.load(Ordering::Relaxed)
-        });
-        assert_eq!(res, ArtworkLookupOutcome::default());
+        let outcome = resolver.lookup(
+            &sample_track(),
+            &sample_request(Vec::new()),
+            &ActiveHttpCancel::new(),
+            &|| false,
+        );
+        assert_eq!(outcome, ArtworkLookupOutcome::default());
     }
 
     #[test]
-    fn lookup_with_config_pre_cancelled_returns_no_error() {
+    fn cancelled_lookup_returns_no_error() {
         let resolver = ArtworkResolver::new().expect("resolver creation");
-        let tr = sample_track();
-        let cancel = ActiveHttpCancel::new();
-        let res = resolver.lookup_with_config_cancellable(
-            &tr,
-            Some("US"),
-            &[ArtworkProvider::Tidal],
-            &cancel,
+        let outcome = resolver.lookup(
+            &sample_track(),
+            &sample_request(vec![ArtworkProvider::Tidal]),
+            &ActiveHttpCancel::new(),
             &|| true,
         );
-        assert_eq!(res, ArtworkLookupOutcome::default());
-        assert!(!res.had_error);
+        assert_eq!(outcome, ArtworkLookupOutcome::default());
+    }
+
+    #[test]
+    fn lookup_reports_why_a_provider_failed() {
+        let resolver = ArtworkResolver::new().expect("resolver creation");
+        let outcome = resolver.lookup(
+            &sample_track(),
+            &sample_request(vec![ArtworkProvider::Tidal]),
+            &ActiveHttpCancel::new(),
+            &|| false,
+        );
+        assert_eq!(outcome.url, None);
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("TIDAL lookup failed: TIDAL Client ID and Secret are not set")
+        );
     }
 }
