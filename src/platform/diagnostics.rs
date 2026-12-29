@@ -217,14 +217,6 @@ pub(crate) fn log_error(target: &str, message: &str) {
     log_event(LogLevel::Error, target, message);
 }
 
-#[cfg(test)]
-pub(crate) fn recent_entries() -> Vec<String> {
-    state().lock().map_or_else(
-        |_| Vec::new(),
-        |s| s.entries.iter().map(|(_, line)| line.clone()).collect(),
-    )
-}
-
 pub(crate) fn log_file_path() -> Option<PathBuf> {
     env::var_os("LOCALAPPDATA").map(|base| {
         PathBuf::from(base)
@@ -272,15 +264,18 @@ mod tests {
 
     #[test]
     fn ring_buffer_caps_capacity() {
+        let mut state = DiagnosticState::new();
         for idx in 0..(RING_CAPACITY + 25) {
-            log_info("test", &format!("entry-{idx}"));
+            state.push_entry(format!("entry-{idx}"));
         }
-        let entries = recent_entries();
-        assert!(entries.len() <= RING_CAPACITY);
-        assert!(
-            entries
-                .last()
-                .is_some_and(|e| e.contains(&format!("entry-{}", RING_CAPACITY + 24)))
+        assert_eq!(state.entries.len(), RING_CAPACITY);
+        assert_eq!(
+            state.entries.front().map(|(_, line)| line.as_str()),
+            Some("entry-25")
+        );
+        assert_eq!(
+            state.entries.back().map(|(_, line)| line.clone()),
+            Some(format!("entry-{}", RING_CAPACITY + 24))
         );
     }
 
