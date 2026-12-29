@@ -522,8 +522,16 @@ fn format_duration(milliseconds: i64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn truncate(value: &str, max_chars: usize) -> String {
-    let truncated: String = value.chars().take(max_chars).collect();
+/// Limits text to Discord's field length, which counts UTF-16 code units, and pads very short text.
+fn truncate(value: &str, max_utf16_units: usize) -> String {
+    let mut units = 0;
+    let truncated: String = value
+        .chars()
+        .take_while(|ch| {
+            units += ch.len_utf16();
+            units <= max_utf16_units
+        })
+        .collect();
     match truncated.chars().count() {
         0 => "  ".to_owned(),
         1 => format!("{truncated} "),
@@ -693,6 +701,16 @@ mod tests {
         assert_eq!(truncate("i", 128), "i ");
         assert_eq!(truncate("?", 128), "? ");
         assert_eq!(truncate("normal title", 128), "normal title");
+    }
+
+    #[test]
+    fn truncate_counts_utf16_units_without_splitting_characters() {
+        assert_eq!(truncate(&"a".repeat(200), 128), "a".repeat(128));
+        assert_eq!(truncate(&"🎵".repeat(100), 128), "🎵".repeat(64));
+        assert_eq!(
+            truncate(&format!("a{}", "🎵".repeat(100)), 128),
+            format!("a{}", "🎵".repeat(63))
+        );
     }
 
     #[test]
