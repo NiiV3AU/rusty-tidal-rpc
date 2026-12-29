@@ -174,37 +174,30 @@ impl ArtworkWorker {
     }
 
     pub(crate) fn request(&self, request: ArtworkRequest) -> bool {
-        {
-            let (lock, cvar) = &*self.queue;
-            let Ok(mut slot) = lock.lock() else {
-                return false;
-            };
-            if slot.closed {
-                return false;
-            }
-            let req_id = self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1;
-            self.latest_request_id.store(req_id, Ordering::Release);
-            slot.pending = Some((req_id, request));
-            cvar.notify_one();
-        }
-        self.active_cancel.cancel();
-        true
+        self.replace_pending(Some(request))
     }
 
     pub(crate) fn cancel_inflight(&self) {
-        {
-            let (lock, _cvar) = &*self.queue;
-            let Ok(mut slot) = lock.lock() else {
-                return;
-            };
-            if slot.closed {
-                return;
-            }
-            let req_id = self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1;
-            self.latest_request_id.store(req_id, Ordering::Release);
-            slot.pending = None;
+        self.replace_pending(None);
+    }
+
+    fn replace_pending(&self, request: Option<ArtworkRequest>) -> bool {
+        let (lock, cvar) = &*self.queue;
+        let Ok(mut slot) = lock.lock() else {
+            return false;
+        };
+        if slot.closed {
+            return false;
         }
+        let req_id = self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1;
+        self.latest_request_id.store(req_id, Ordering::Release);
+        slot.pending = request.map(|request| (req_id, request));
+        // Cancel while holding the queue lock: the worker cannot pick up the new request yet, so
+        // only the superseded one can be hit.
         self.active_cancel.cancel();
+        drop(slot);
+        cvar.notify_one();
+        true
     }
 }
 

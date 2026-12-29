@@ -1,19 +1,28 @@
 use std::{
+    cell::UnsafeCell,
     ffi::c_void,
     fmt::Write as _,
     mem::size_of,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use windows::{
-    Win32::Networking::WinHttp::{
-        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
-        WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
-        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+    Win32::{
+        Foundation::WIN32_ERROR,
+        Networking::WinHttp::{
+            INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ASYNC_RESULT,
+            WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING, WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE,
+            WINHTTP_CALLBACK_STATUS_READ_COMPLETE, WINHTTP_CALLBACK_STATUS_REQUEST_ERROR,
+            WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE, WINHTTP_FLAG_ASYNC, WINHTTP_FLAG_SECURE,
+            WINHTTP_OPTION_CONTEXT_VALUE, WINHTTP_OPTION_REDIRECT_POLICY,
+            WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP, WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+            WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+            WinHttpSendRequest, WinHttpSetOption, WinHttpSetStatusCallback, WinHttpSetTimeouts,
+        },
     },
     core::{Error as WinError, PCWSTR, w},
 };
@@ -22,14 +31,15 @@ use crate::platform::branding::USER_AGENT;
 
 const CONNECT_TIMEOUT_MS: i32 = 2_000;
 const IO_TIMEOUT_MS: i32 = 4_000;
+/// Upper bound per step in case `WinHTTP` never reports a completion.
+const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_CHUNK_BYTES: usize = 8_192;
+const CALLBACK_NOTIFICATIONS: u32 = WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE
+    | WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE
+    | WINHTTP_CALLBACK_STATUS_READ_COMPLETE
+    | WINHTTP_CALLBACK_STATUS_REQUEST_ERROR
+    | WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING;
 pub(crate) const MAX_HTTP_BODY_BYTES: usize = 1_048_576;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SendHandle(*mut c_void);
-
-// SAFETY: WinHTTP handles can be closed from another thread to abort synchronous I/O;
-// access to the active handle pointer is synchronized by a Mutex inside `ActiveHttpCancel`.
-unsafe impl Send for SendHandle {}
 
 #[derive(Debug)]
 struct WinHttpHandle(*mut c_void);
@@ -51,13 +61,128 @@ impl Drop for WinHttpHandle {
     }
 }
 
-/// Thread-safe cancellation handle holding the currently in-flight `WinHTTP` request `HINTERNET`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Completion {
+    Sent,
+    HeadersAvailable,
+    Read(usize),
+    Failed(WIN32_ERROR),
+}
+
+#[derive(Debug, Default)]
+struct RequestProgress {
+    completion: Option<Completion>,
+    cancelled: bool,
+}
+
+/// State shared between the requesting thread and the `WinHTTP` status callback.
+#[derive(Debug)]
+struct RequestContext {
+    progress: Mutex<RequestProgress>,
+    changed: Condvar,
+    chunk: UnsafeCell<[u8; READ_CHUNK_BYTES]>,
+}
+
+// SAFETY: `chunk` is only written by WinHTTP between `WinHttpReadData` and its completion, and only
+// read by the requesting thread after it has observed that completion through `progress`.
+unsafe impl Sync for RequestContext {}
+
+impl RequestContext {
+    const fn new() -> Self {
+        Self {
+            progress: Mutex::new(RequestProgress {
+                completion: None,
+                cancelled: false,
+            }),
+            changed: Condvar::new(),
+            chunk: UnsafeCell::new([0; READ_CHUNK_BYTES]),
+        }
+    }
+
+    fn complete(&self, completion: Completion) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.completion = Some(completion);
+        }
+        self.changed.notify_all();
+    }
+
+    fn cancel(&self) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.cancelled = true;
+        }
+        self.changed.notify_all();
+    }
+
+    fn wait(&self, is_cancelled: &dyn Fn() -> bool) -> Result<Completion> {
+        let deadline = Instant::now() + STEP_TIMEOUT;
+        let mut progress = self
+            .progress
+            .lock()
+            .map_err(|_| anyhow::anyhow!("HTTP request state poisoned"))?;
+        loop {
+            if progress.cancelled || is_cancelled() {
+                anyhow::bail!("HTTP request cancelled");
+            }
+            match progress.completion.take() {
+                Some(Completion::Failed(code)) => {
+                    return Err(WinError::from_hresult(code.to_hresult()).into());
+                }
+                Some(completion) => return Ok(completion),
+                None => {}
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("HTTP request timed out");
+            }
+            progress = self
+                .changed
+                .wait_timeout(progress, remaining)
+                .map_err(|_| anyhow::anyhow!("HTTP request state poisoned"))?
+                .0;
+        }
+    }
+}
+
+unsafe extern "system" fn on_request_status(
+    _handle: *mut c_void,
+    context: usize,
+    status: u32,
+    info: *mut c_void,
+    info_len: u32,
+) {
+    let context = context as *const RequestContext;
+    if context.is_null() {
+        return;
+    }
+    if status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING {
+        // SAFETY: HANDLE_CLOSING is the last callback for a request, so this releases the
+        // reference that `ActiveRequest::open` handed to WinHTTP exactly once.
+        drop(unsafe { Arc::from_raw(context) });
+        return;
+    }
+    // SAFETY: WinHTTP's own reference keeps the context alive until HANDLE_CLOSING.
+    let context = unsafe { &*context };
+    let completion = match status {
+        WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE => Completion::Sent,
+        WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE => Completion::HeadersAvailable,
+        WINHTTP_CALLBACK_STATUS_READ_COMPLETE => Completion::Read(info_len as usize),
+        WINHTTP_CALLBACK_STATUS_REQUEST_ERROR if !info.is_null() => {
+            // SAFETY: For REQUEST_ERROR, `info` points to a WINHTTP_ASYNC_RESULT.
+            let result = unsafe { &*info.cast::<WINHTTP_ASYNC_RESULT>() };
+            Completion::Failed(WIN32_ERROR(result.dwError))
+        }
+        _ => return,
+    };
+    context.complete(completion);
+}
+
+/// Cancels the `WinHTTP` request that is currently in flight, if any.
 ///
-/// Calling `cancel()` takes ownership of the active request handle (if any) and closes it
-/// exactly once via `WinHttpCloseHandle`, immediately aborting any blocked `WinHTTP` I/O.
+/// `cancel()` only signals the requesting thread. That thread owns the handle and closes it, so no
+/// other thread can close a handle that is still in use.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ActiveHttpCancel {
-    active_request: Arc<Mutex<Option<SendHandle>>>,
+    active_request: Arc<Mutex<Option<Arc<RequestContext>>>>,
 }
 
 impl ActiveHttpCancel {
@@ -66,17 +191,13 @@ impl ActiveHttpCancel {
     }
 
     pub(crate) fn cancel(&self) {
-        let handle = {
-            let Ok(mut guard) = self.active_request.lock() else {
-                return;
-            };
-            guard.take()
-        };
-        if let Some(handle) = handle {
-            // SAFETY: `handle` was exclusively taken from `active_request`, preventing double-close.
-            unsafe {
-                let _ = WinHttpCloseHandle(handle.0);
-            }
+        let context = self
+            .active_request
+            .lock()
+            .ok()
+            .and_then(|mut active| active.take());
+        if let Some(context) = context {
+            context.cancel();
         }
     }
 
@@ -84,77 +205,141 @@ impl ActiveHttpCancel {
     pub(crate) fn has_active_request(&self) -> bool {
         self.active_request
             .lock()
-            .is_ok_and(|guard| guard.is_some())
+            .is_ok_and(|active| active.is_some())
     }
 }
 
-struct RequestRegistration<'a> {
+/// An open asynchronous request handle, closed by the thread that created it.
+struct ActiveRequest<'a> {
     cancel: &'a ActiveHttpCancel,
-    handle: SendHandle,
+    handle: WinHttpHandle,
+    context: Arc<RequestContext>,
 }
 
-impl<'a> RequestRegistration<'a> {
-    fn register(
+impl<'a> ActiveRequest<'a> {
+    fn open(
         cancel: &'a ActiveHttpCancel,
-        raw_handle: *mut c_void,
+        handle: WinHttpHandle,
         is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Self> {
-        let handle = SendHandle(raw_handle);
-        let (cancelled, displaced) = {
-            let Ok(mut guard) = cancel.active_request.lock() else {
-                // SAFETY: `raw_handle` was newly created and not stored anywhere else.
-                unsafe {
-                    let _ = WinHttpCloseHandle(raw_handle);
-                }
-                anyhow::bail!("HTTP cancellation mutex poisoned");
-            };
-            if is_cancelled() {
-                (true, None)
-            } else {
-                (false, guard.replace(handle))
-            }
+        let context = Arc::new(RequestContext::new());
+        let context_value = Arc::as_ptr(&context) as usize;
+        // SAFETY: `handle.0` is a valid request handle and the option value is pointer-sized.
+        unsafe {
+            WinHttpSetOption(
+                Some(handle.0.cast_const()),
+                WINHTTP_OPTION_CONTEXT_VALUE,
+                Some(&context_value.to_ne_bytes()),
+            )
+        }
+        .context("WinHttpSetOption(WINHTTP_OPTION_CONTEXT_VALUE) failed")?;
+
+        let callback_reference = Arc::into_raw(Arc::clone(&context));
+        // SAFETY: The callback matches the expected signature and its context outlives the handle
+        // because `callback_reference` is only released on HANDLE_CLOSING.
+        let previous = unsafe {
+            WinHttpSetStatusCallback(handle.0, Some(on_request_status), CALLBACK_NOTIFICATIONS, 0)
         };
-
-        if let Some(prev) = displaced {
-            // SAFETY: `prev` was exclusively displaced from `cancel`.
-            unsafe {
-                let _ = WinHttpCloseHandle(prev.0);
-            }
+        if previous.is_some_and(|callback| callback as usize == usize::MAX) {
+            let error = WinError::from_thread();
+            // SAFETY: Registration failed, so WinHTTP never took over this reference.
+            drop(unsafe { Arc::from_raw(callback_reference) });
+            return Err(error).context("WinHttpSetStatusCallback failed");
         }
 
-        if cancelled {
-            // SAFETY: `raw_handle` was never stored in `cancel` and has no other owner.
-            unsafe {
-                let _ = WinHttpCloseHandle(raw_handle);
-            }
-            anyhow::bail!("HTTP request cancelled");
+        let request = Self {
+            cancel,
+            handle,
+            context,
+        };
+        let mut active = cancel
+            .active_request
+            .lock()
+            .map_err(|_| anyhow::anyhow!("HTTP cancellation mutex poisoned"))?;
+        let cancelled = is_cancelled();
+        if !cancelled {
+            *active = Some(Arc::clone(&request.context));
         }
-
-        Ok(Self { cancel, handle })
+        // Released before `request` can drop, because its destructor takes the same lock.
+        drop(active);
+        anyhow::ensure!(!cancelled, "HTTP request cancelled");
+        Ok(request)
     }
 
     const fn as_ptr(&self) -> *mut c_void {
         self.handle.0
     }
+
+    fn send(&self, headers: &[u16], is_cancelled: &dyn Fn() -> bool) -> Result<()> {
+        // SAFETY: The handle is open, `headers` holds UTF-16 code units, and the context value is
+        // the one already registered for this handle.
+        unsafe {
+            WinHttpSendRequest(
+                self.as_ptr(),
+                (!headers.is_empty()).then_some(headers),
+                None,
+                0,
+                0,
+                Arc::as_ptr(&self.context) as usize,
+            )
+        }?;
+        self.expect(Completion::Sent, is_cancelled)
+    }
+
+    fn receive_headers(&self, is_cancelled: &dyn Fn() -> bool) -> Result<()> {
+        // SAFETY: The request was sent completely.
+        unsafe { WinHttpReceiveResponse(self.as_ptr(), core::ptr::null_mut()) }?;
+        self.expect(Completion::HeadersAvailable, is_cancelled)
+    }
+
+    /// Reads the next chunk of the response body into `body` and returns its length.
+    fn read_chunk(
+        &self,
+        body: &mut Vec<u8>,
+        max_len: usize,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        let max_len = max_len.min(READ_CHUNK_BYTES);
+        // SAFETY: The chunk buffer lives in the context until HANDLE_CLOSING, no other read is
+        // pending, and asynchronous reads require a null byte counter.
+        unsafe {
+            WinHttpReadData(
+                self.as_ptr(),
+                self.context.chunk.get().cast(),
+                u32::try_from(max_len)?,
+                core::ptr::null_mut(),
+            )
+        }?;
+        let Completion::Read(len) = self.context.wait(is_cancelled)? else {
+            anyhow::bail!("Unexpected WinHTTP completion while reading");
+        };
+        // SAFETY: The read has completed, so WinHTTP no longer writes to the buffer.
+        let chunk = unsafe { &*self.context.chunk.get() };
+        let chunk = chunk
+            .get(..len)
+            .context("WinHTTP reported more bytes than requested")?;
+        body.extend_from_slice(chunk);
+        Ok(len)
+    }
+
+    fn expect(&self, expected: Completion, is_cancelled: &dyn Fn() -> bool) -> Result<()> {
+        let completion = self.context.wait(is_cancelled)?;
+        anyhow::ensure!(
+            completion == expected,
+            "Unexpected WinHTTP completion {completion:?}"
+        );
+        Ok(())
+    }
 }
 
-impl Drop for RequestRegistration<'_> {
+impl Drop for ActiveRequest<'_> {
     fn drop(&mut self) {
-        let to_close = {
-            let Ok(mut guard) = self.cancel.active_request.lock() else {
-                return;
-            };
-            if guard.as_ref().is_some_and(|active| *active == self.handle) {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(handle) = to_close {
-            // SAFETY: `handle` was exclusively taken from `cancel`, so `cancel()` will not close it.
-            unsafe {
-                let _ = WinHttpCloseHandle(handle.0);
-            }
+        if let Ok(mut active) = self.cancel.active_request.lock()
+            && active
+                .as_ref()
+                .is_some_and(|context| Arc::ptr_eq(context, &self.context))
+        {
+            active.take();
         }
     }
 }
@@ -320,7 +505,7 @@ impl WinHttpClient {
                 WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                 PCWSTR::null(),
                 PCWSTR::null(),
-                0,
+                WINHTTP_FLAG_ASYNC,
             )
         };
         if raw_session.is_null() {
@@ -407,10 +592,10 @@ impl WinHttpClient {
             return Err(WinError::from_thread())
                 .with_context(|| format!("WinHttpOpenRequest failed for {}", parsed.host));
         }
-        let req_guard = RequestRegistration::register(cancel, raw_request, is_cancelled)?;
-        let req = req_guard.as_ptr();
+        let request = ActiveRequest::open(cancel, WinHttpHandle(raw_request), is_cancelled)?;
+        let req = request.as_ptr();
 
-        // SAFETY: `req` is an active WinHTTP request handle owned by `req_guard`.
+        // SAFETY: `req` is an active WinHTTP request handle owned by `request`.
         unsafe {
             WinHttpSetTimeouts(
                 req,
@@ -433,24 +618,13 @@ impl WinHttpClient {
         }
         .context("WinHttpSetOption(WINHTTP_OPTION_REDIRECT_POLICY) failed")?;
 
-        if is_cancelled() {
-            anyhow::bail!("HTTP request cancelled");
-        }
-
         let headers_wide: Vec<u16> = formatted_headers.encode_utf16().collect();
-        let headers_opt = (!headers_wide.is_empty()).then_some(headers_wide.as_slice());
-
-        // SAFETY: `req` is valid and `headers_opt` holds UTF-16 code units matching its slice length.
-        unsafe { WinHttpSendRequest(req, headers_opt, None, 0, 0, 0) }
-            .with_context(|| format!("WinHttpSendRequest failed for {}", parsed.host))?;
-
-        if is_cancelled() {
-            anyhow::bail!("HTTP request cancelled");
-        }
-
-        // SAFETY: `req` has completed sending and awaits response headers.
-        unsafe { WinHttpReceiveResponse(req, core::ptr::null_mut()) }
-            .with_context(|| format!("WinHttpReceiveResponse failed for {}", parsed.host))?;
+        request
+            .send(&headers_wide, is_cancelled)
+            .with_context(|| format!("Sending the request to {} failed", parsed.host))?;
+        request
+            .receive_headers(is_cancelled)
+            .with_context(|| format!("Receiving the response from {} failed", parsed.host))?;
 
         let mut status_code: u32 = 0;
         let mut status_len = u32::try_from(size_of::<u32>()).unwrap_or(4);
@@ -471,69 +645,35 @@ impl WinHttpClient {
             anyhow::bail!("HTTP {} returned status {status_code}", parsed.host);
         }
 
-        read_response_body(req, &parsed.host, is_cancelled)
+        read_response_body(&request, &parsed.host, is_cancelled)
     }
 }
 
 fn read_response_body(
-    req: *mut c_void,
+    request: &ActiveRequest<'_>,
     host: &str,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    let mut chunk = [0u8; 8192];
     loop {
-        if is_cancelled() {
-            anyhow::bail!("HTTP request cancelled");
+        // One byte beyond the limit is enough to detect oversized responses.
+        let max_len = MAX_HTTP_BODY_BYTES + 1 - body.len();
+        let len = request
+            .read_chunk(&mut body, max_len, is_cancelled)
+            .with_context(|| format!("Reading the response from {host} failed"))?;
+        if len == 0 {
+            return Ok(body);
         }
-        if body.len() >= MAX_HTTP_BODY_BYTES {
-            let mut probe = [0u8; 1];
-            let mut probe_read: u32 = 0;
-            // SAFETY: `req` is valid and `probe` is a 1-byte mutable stack buffer.
-            unsafe {
-                WinHttpReadData(
-                    req,
-                    probe.as_mut_ptr().cast::<c_void>(),
-                    1,
-                    &raw mut probe_read,
-                )
-            }
-            .context("WinHttpReadData size probe failed")?;
-            if probe_read > 0 {
-                anyhow::bail!(
-                    "HTTP response from {host} exceeded {MAX_HTTP_BODY_BYTES} byte limit",
-                );
-            }
-            break;
+        if body.len() > MAX_HTTP_BODY_BYTES {
+            anyhow::bail!("HTTP response from {host} exceeded {MAX_HTTP_BODY_BYTES} byte limit");
         }
-        let max_read = chunk.len().min(MAX_HTTP_BODY_BYTES - body.len());
-        let max_read_u32 = u32::try_from(max_read).unwrap_or(u32::MAX);
-        let mut bytes_read: u32 = 0;
-        // SAFETY: `req` is valid and `chunk` can hold at least `max_read_u32` bytes.
-        unsafe {
-            WinHttpReadData(
-                req,
-                chunk.as_mut_ptr().cast::<c_void>(),
-                max_read_u32,
-                &raw mut bytes_read,
-            )
-        }
-        .with_context(|| format!("WinHttpReadData failed for {host}"))?;
-
-        if bytes_read == 0 {
-            break;
-        }
-        let count = usize::try_from(bytes_read)
-            .unwrap_or(max_read)
-            .min(max_read);
-        body.extend_from_slice(&chunk[..count]);
     }
-
-    Ok(body)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::{net::TcpListener, thread};
+
     use super::*;
 
     #[test]
@@ -640,44 +780,57 @@ mod tests {
     }
 
     #[test]
-    fn cancel_token_closes_local_handle_without_double_close() {
+    fn cancel_aborts_blocked_request_and_releases_its_context() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent server");
+        let url = format!("https://{}/", listener.local_addr().expect("local address"));
         let client = WinHttpClient::new().expect("WinHttpOpen should succeed");
-        let host = to_wide_null("example.invalid");
-        let connect = WinHttpHandle(unsafe {
-            WinHttpConnect(
-                client.session.0,
-                PCWSTR::from_raw(host.as_ptr()),
-                INTERNET_DEFAULT_HTTPS_PORT,
-                0,
-            )
-        });
-        assert!(!connect.0.is_null());
-
-        let path = to_wide_null("/");
-        let raw_req = unsafe {
-            WinHttpOpenRequest(
-                connect.0,
-                w!("GET"),
-                PCWSTR::from_raw(path.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                core::ptr::null(),
-                WINHTTP_FLAG_SECURE,
-            )
-        };
-        assert!(!raw_req.is_null());
-
         let cancel = ActiveHttpCancel::new();
-        let guard = RequestRegistration::register(&cancel, raw_req, &|| false)
-            .expect("registration should succeed");
-        assert!(cancel.has_active_request());
 
+        let request = {
+            let cancel = cancel.clone();
+            thread::spawn(move || client.get_bytes(&url, &[], &[], &cancel, &|| false))
+        };
+        let (_silent_connection, _) = listener.accept().expect("client should connect");
+        let context = cancel
+            .active_request
+            .lock()
+            .expect("cancellation mutex")
+            .as_ref()
+            .map(Arc::downgrade)
+            .expect("request should be registered");
+
+        let cancelled_at = Instant::now();
         cancel.cancel();
+        let error = request
+            .join()
+            .expect("request thread should not panic")
+            .expect_err("cancelled request must fail");
+
+        assert!(format!("{error:#}").contains("cancelled"), "{error:#}");
+        assert!(cancelled_at.elapsed() < Duration::from_secs(1));
         assert!(!cancel.has_active_request());
+        while context.strong_count() > 0 {
+            assert!(
+                cancelled_at.elapsed() < Duration::from_secs(5),
+                "WinHTTP should release the context after closing the handle"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
 
-        // Second cancel and guard drop must both be safe no-ops without double-closing `raw_req`.
-        cancel.cancel();
-        drop(guard);
+    #[test]
+    fn refused_connection_reports_an_error() {
+        let address = TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("reserve a closed port");
+        let client = WinHttpClient::new().expect("WinHttpOpen should succeed");
+        let cancel = ActiveHttpCancel::new();
+
+        let error = client
+            .get_bytes(&format!("https://{address}/"), &[], &[], &cancel, &|| false)
+            .expect_err("connection should be refused");
+
+        assert!(!format!("{error:#}").contains("cancelled"), "{error:#}");
         assert!(!cancel.has_active_request());
     }
 }
