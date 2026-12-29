@@ -1,58 +1,131 @@
 # Rusty TIDAL RPC
 
-A lightweight, native Win32 & Direct2D Discord Rich Presence tray utility for the TIDAL Desktop app on Windows.
+**Shows the song you are playing in TIDAL on your Discord profile**, with album cover, progress bar and a button to open it in TIDAL. A small, free app for Windows that sits quietly next to the clock.
 
----
+![Preview: a Discord profile showing the current song next to the app's settings window](assets/preview.png)
 
-## Key Highlights
+<sub>Left: illustration of the Discord profile. Right: the settings window. Song and artist are made up.</sub>
 
-- **Near-Zero Idle CPU (Event-Driven SMTC)**: Driven by Windows Runtime System Media Transport Controls (`SessionsChanged`, `PlaybackInfoChanged`, `MediaPropertiesChanged`, `TimelinePropertiesChanged`), `WM_POWERBROADCAST` suspend/resume events, and `WM_WTSSESSION_CHANGE` unlock events. Timers only run while a track is active: a 15s resync, and reconnect attempts every 2 to 15s while Discord is not reachable.
-- **Pure Native Windows Stack (7 Direct Dependencies)**:
-  - **WinHTTP (`Win32_Networking_WinHttp`)**: Native TLS/HTTPS artwork resolution using Windows' OS certificate store and asynchronous requests that are cancelled immediately on rapid skips or shutdown.
-  - **Overlapped Discord Named-Pipe IPC (`src/discord/ipc.rs`)**: Non-hanging Win32 `FILE_FLAG_OVERLAPPED` named-pipe transport (`\\?\pipe\discord-ipc-*`) with 1.5s I/O timeouts and `CancelIoEx` protection.
-  - **Native Win32 System Tray (`Shell_NotifyIconW`)**: Dynamic status indicator badges (Playing / Paused / Disconnected / Disabled / Idle), `TaskbarCreated` Explorer-restart recovery, taskbar light/dark theme adaptation, and a native right-click context menu.
-  - **Direct2D + DirectWrite Flyout UI**: Hardware-accelerated settings flyout supporting keyboard navigation (`Tab`, `Shift+Tab`, `Enter`, `Space`, `Esc`) and DPI-aware multi-monitor clamping.
-- **Multi-Provider Artwork & Direct Track Links**:
-  1. **TIDAL Catalog Search** (Primary, through the official TIDAL API with WinRT/user region detection, covers up to `1280x1280`, and direct track links; needs [your own API credentials](#tidal-api-credentials-optional))
-  2. **Deezer API** (Secondary token-free fallback, `1000x1000` covers)
-  3. **Apple Music / iTunes API** (Tertiary fallback)
-  - Includes same-album cover reuse across tracks and a bounded 7-day disk cache under `%LOCALAPPDATA%\rusty-tidal-rpc\artwork-cache.json`.
-- **Configurable Pause & Presence Behavior**:
-  - **Pause Behavior**: Keep paused timestamp, clear after delay (`Clear (5m)` / `30–3600s`), or clear immediately on pause.
-  - **Status Display**: Song Title, Artist Name, or App Name (`TIDAL`).
-  - **Timestamps & TIDAL Links**: Toggleable track timestamps and configurable TIDAL links (*Button + Links*, *Button Only*, *Links Only*, or *None*).
-  - **Diagnostic Logging**: Opt-in rotating log (`%LOCALAPPDATA%\rusty-tidal-rpc\diagnostics.log`) plus an always-active in-memory ringbuffer and panic hook.
-- **Persistent Settings & Safe Single-Instance Guard**:
-  - Stored cleanly under `HKCU\Software\rusty-tidal-rpc` (with automatic fallback read from legacy `HKCU\Software\tidal-rpc-rust` and `HKCU\Software\tidal-discord-rpc`).
-  - Per-user autostart via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`RustyTidalRpc`).
-  - Single-instance lock via `Local\rusty-tidal-rpc-single-instance` released only after Discord presence and cache flush complete, or after 4 seconds at most.
+## Get started
 
----
+You need Windows 10 (version 1809 or newer) or 11, the [TIDAL desktop app](https://tidal.com/download) and the Discord desktop app. The web players do not work.
 
-## Installation & Running
+1. **Download** `rusty-tidal-rpc-windows-x64.exe` from the [latest release](https://github.com/NiiV3AU/rusty-tidal-rpc/releases/latest) and put it in a folder where it can stay. There is nothing to install.
+2. **Start it.** The settings window opens on the first start. Turn on **Start with Windows** if you like.
+3. **Play a song in TIDAL.** It appears on your Discord profile within a few seconds.
 
-### Requirements
-- Windows 10 (version 1809 or newer) / Windows 11 (`x64`)
-- [TIDAL Desktop App](https://tidal.com/download)
-- Discord Desktop Client
+> [!NOTE]
+> Windows may warn about an unknown publisher because the app is not signed. If you downloaded it from the release page above, choose **More info → Run anyway**. You can also [check the file first](#check-the-download).
 
-### Pre-built Release
-Download `rusty-tidal-rpc-windows-x64.exe` (and `rusty-tidal-rpc-windows-x64.exe.sha256`) from the [Releases](https://github.com/NiiV3AU/rusty-tidal-rpc/releases) page. No installer or external runtime DLLs required.
+## Everyday use
 
-Each release also carries the license texts: `LICENSE`, `THIRD-PARTY-LICENSES.txt` (Rust crates), and `RUST-STD-LICENSES.html` (Rust standard library).
+The app lives in the tray next to the clock. If you cannot see it, click the small arrow **^** there.
 
-Verify binary integrity and build provenance:
+- **Left-click** the icon to open the settings.
+- **Right-click** it to turn the Discord display on or off, or to quit.
+- **Point at it** to see what it is doing right now.
+
+| Icon dot | Meaning |
+|---|---|
+| 🟦 Turquoise | Your song is shown on Discord |
+| 🟧 Orange | Paused |
+| 🟥 Red | Discord is not running or not reachable yet |
+| ⬜ Gray | Discord display is turned off |
+| No dot | Nothing is playing in TIDAL |
+
+## Settings
+
+Point at a setting to see a short explanation at the bottom of the window. Changes apply immediately.
+
+| Setting | What it does |
+|---|---|
+| **Discord Presence** | Shows or hides your music on Discord |
+| **Start with Windows** | Starts the app when you sign in |
+| **When Paused** | Keep showing the song, hide it after 5 minutes, or hide it at once |
+| **Status Line** | What follows "Listening to" under your name: song, artist or TIDAL |
+| **TIDAL Links** | Adds a "Listen on TIDAL" button, makes title and cover clickable, both or neither |
+| **Progress Bar** | Shows how far the song has played |
+| **Country** | Only needed if covers from the wrong country show up |
+| **Album Covers** | Where covers are searched, and in which order |
+
+### Better covers and direct links (optional)
+
+Without any setup, covers come from Deezer and Apple Music, and links open a TIDAL search. With your own TIDAL developer key, you get TIDAL's own covers and links straight to the song:
+
+1. Sign in to the [TIDAL developer dashboard](https://developer.tidal.com/dashboard) with your TIDAL account and create an app. The name does not matter, and no other options are needed.
+2. Copy the **Client ID** and paste it into **TIDAL Client ID** in the settings (`Ctrl+V`, then `Enter`).
+3. Do the same with the **Client Secret**. It is stored encrypted and never shown again.
+
+Do not share the Client Secret. TIDAL's [developer terms](https://developer.tidal.com/documentation/guidelines/guidelines-developer-terms) allow non-commercial use only.
+
+## Update or remove
+
+**Update:** Download the new version and start it. It replaces the running one, keeps your settings, and **Start with Windows** switches to the new file. You can then delete the old file.
+
+**Remove:** Turn off **Start with Windows**, quit the app and delete the file. To erase your settings as well, delete the registry key `HKEY_CURRENT_USER\Software\rusty-tidal-rpc` and the folder `%LOCALAPPDATA%\rusty-tidal-rpc`.
+
+## Something is not working?
+
+<details>
+<summary><b>Nothing shows up on Discord</b></summary>
+
+- Use the desktop apps of TIDAL and Discord, not the websites.
+- Check in Discord's settings, under **Activity Privacy**, that sharing your activity is turned on.
+- Look at the dot on the tray icon. Red means that Discord is not reachable; the app keeps trying on its own.
+</details>
+
+<details>
+<summary><b>I cannot see the "Listen on TIDAL" button</b></summary>
+
+Discord hides the button on your own profile. Other people can see it.
+</details>
+
+<details>
+<summary><b>The cover is missing or wrong</b></summary>
+
+Not every song is found. Point at the status in the top right corner of the settings window to see why. A [TIDAL developer key](#better-covers-and-direct-links-optional) gives the best results.
+</details>
+
+<details>
+<summary><b>It does not start with Windows although it is turned on</b></summary>
+
+Open the Windows Task Manager, go to **Startup apps** and check that the app is not disabled there.
+</details>
+
+<details>
+<summary><b>I want to report a problem</b></summary>
+
+Turn on **Troubleshooting Log**, repeat what went wrong, and [open an issue](https://github.com/NiiV3AU/rusty-tidal-rpc/issues) with the file `%LOCALAPPDATA%\rusty-tidal-rpc\diagnostics.log`. It contains the songs you played while it was on, so look through it first. The log never grows beyond about half a megabyte.
+</details>
+
+## Your privacy
+
+- **No tracking.** The app has no accounts, ads or statistics. Settings and logs stay on your PC.
+- **Discord** receives title, artist, album, cover, links and playback position. Your Discord privacy settings decide who sees them.
+- **TIDAL, Deezer and Apple Music** receive title, artist and album to find the cover, but only if they are turned on in the settings. TIDAL and Apple Music also get your two-letter country code.
+- **Your TIDAL key** is only sent to TIDAL.
+
+## For the technically curious
+
+The app is written in Rust and uses Windows' own components instead of a browser engine. See [how it works](docs/ARCHITECTURE.md) and the [changelog](CHANGELOG.md).
+
+<details>
+<summary><b id="check-the-download">Check the download</b></summary>
+
 ```powershell
 Get-FileHash .\rusty-tidal-rpc-windows-x64.exe -Algorithm SHA256
 Get-Content .\rusty-tidal-rpc-windows-x64.exe.sha256
-# Optional (with GitHub CLI):
+# Optional, with the GitHub CLI:
 gh attestation verify .\rusty-tidal-rpc-windows-x64.exe --repo NiiV3AU/rusty-tidal-rpc
 ```
 
-> **Windows SmartScreen Note**: Release binaries are currently unsigned (no commercial EV/Authenticode certificate). Windows Defender SmartScreen may display a prompt on first launch; verify the SHA-256 hash and GitHub build provenance attestation above before clicking *More info -> Run anyway*, or build from source.
+Both hashes must match. The `.sha256` file is on the release page, together with the license texts.
+</details>
 
-### Building from Source
-Requires Rust `1.88+` (MSRV `1.88`) and the Windows SDK (`rc.exe` is required for `--release` resource embedding):
+<details>
+<summary><b>Build it yourself</b></summary>
+
+Requires Rust 1.88 or newer and the Windows SDK (`rc.exe`).
 
 ```powershell
 git clone https://github.com/NiiV3AU/rusty-tidal-rpc.git
@@ -60,56 +133,16 @@ cd rusty-tidal-rpc
 cargo build --release --locked
 .\target\release\rusty-tidal-rpc.exe
 ```
+</details>
 
-Left-click the tray icon to open the settings flyout, or right-click for quick actions (*Open Settings*, *Discord Presence*, *Start with Windows*, *Quit*).
+<details>
+<summary><b>Use your own Discord application</b></summary>
 
----
+The app uses its own Discord application (`1587273421790908549`). To show a different name and icon, create one in the [Discord Developer Portal](https://discord.com/developers/applications) and enter its ID under **Discord App ID**. Also upload the Rich Presence art assets `tidal`, `play` and `pause` there. Leave the field empty to go back to the default.
 
-## Configuration
-
-### TIDAL API Credentials (Optional)
-TIDAL covers and direct track links come from the official TIDAL API, which requires a Client ID and Client Secret. Without them, covers come from Deezer and Apple Music, and links open a TIDAL search instead of the track.
-
-1. Log in to the [TIDAL developer dashboard](https://developer.tidal.com/dashboard) with your TIDAL account and create an app.
-2. Copy the **Client ID** and **Client Secret** from the app's *Overview* tab. The catalog search needs no scopes and no redirect URI.
-3. Paste both into the settings flyout (`Ctrl+V`) and confirm each with `Enter`.
-
-The Client Secret is stored encrypted for your Windows user (DPAPI) and is never shown again. To remove it, select the field, press `Del`, then `Enter`. TIDAL's [Developer Terms](https://developer.tidal.com/documentation/guidelines/guidelines-developer-terms) apply to your credentials and allow non-commercial use only.
-
-### Custom Discord Application ID (Optional)
-Out of the box, `rusty-tidal-rpc` works zero-config using this project's own Discord Application ID (`1587273421790908549`). It is unofficial and not affiliated with TIDAL.
-
-To show a different name and icon in Discord, create your own application in the Discord Developer Portal, then either:
-1. Enter your numeric Discord Application ID directly in the **Discord App ID** input field inside the flyout (`17–20` digits; leave blank to revert to the built-in ID). Upload the Rich Presence art assets `tidal`, `play` and `pause` for this, or
-2. Override it for a launch via environment variable when no flyout override is saved:
-
-```powershell
-$env:TIDAL_RPC_DISCORD_APP_ID = "your_application_id"
-.\rusty-tidal-rpc.exe
-```
-
----
-
-## Architecture
-
-Layered acyclic module graph (`src/`):
-- **Layer 0 (`model`, `config`)**: Core domain types (`Track`, `AppEvent`, `UiStatusSnapshot`), settings schema & Win32 registry persistence (`ConfigStore` trait).
-- **Layer 1 (`platform`)**: App branding/identifiers, `SingleInstanceGuard`, diagnostics ringbuffer & opt-in log rotation, OS region lookup.
-- **Layer 2 (`media`, `artwork`, `discord`)**: WinRT SMTC event monitor & artist resolution, cancellable WinHTTP catalog providers + LRU/album/disk cache, overlapped Named-Pipe Discord IPC + presence debouncing.
-- **Layer 3 (`tray`, `ui`)**: Native `Shell_NotifyIconW` host window & SVG rasterizer with status badges, Direct2D/DirectWrite settings flyout.
-- **Layer 4 (`app`, `main`)**: Event coordinator (`CoordinatorState`), tray/message loop, shutdown sequencing.
-
----
-
-## Privacy
-
-- **Music catalogs**: To find cover art and track links, title, artist, and album are sent to the enabled providers (TIDAL, Deezer, Apple Music). TIDAL and Apple Music also receive a two-letter country code, taken from your Windows region or your setting.
-- **Discord**: The local Discord client receives title, artist, album, playback state, cover art and track links, and, unless timestamps are turned off, the start and end time of the track. While paused, the paused position is included in the status text. Discord shows this to other users according to your Discord privacy settings.
-- **Local only**: Settings, the artwork cache, and diagnostic logs stay on your PC. There is no telemetry.
-- **TIDAL credentials**: Your Client ID and Client Secret are only sent to TIDAL's login server (`auth.tidal.com`) to obtain access tokens, which are kept in memory.
-
----
+For a single start, set the environment variable `TIDAL_RPC_DISCORD_APP_ID` instead. It only applies while the field is empty and needs no art assets.
+</details>
 
 ## License
 
-Released under the [MIT License](LICENSE). Originally inspired by Stavros Avramidis's work and forked from [Kaiddd/tidal-rpc-rust](https://github.com/Kaiddd/tidal-rpc-rust). Not affiliated with or endorsed by TIDAL or Discord.
+[MIT](LICENSE). Forked from [Kaiddd/tidal-rpc-rust](https://github.com/Kaiddd/tidal-rpc-rust), originally based on work by Stavros Avramidis. This is an unofficial project, not affiliated with or endorsed by TIDAL or Discord.

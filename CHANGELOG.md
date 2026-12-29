@@ -6,7 +6,7 @@ All notable changes to `rusty-tidal-rpc` are documented in this file.
 
 ### Fork & Architecture
 - Renamed package, executable (`rusty-tidal-rpc.exe`), and Windows identifiers (`Local\rusty-tidal-rpc-single-instance`, `HKCU\Software\rusty-tidal-rpc`, `RustyTidalRpc`) with automatic fallback read from legacy `HKCU\Software\tidal-rpc-rust` and `HKCU\Software\tidal-discord-rpc`.
-- Reorganized codebase into an acyclic 5-layer module architecture (`model`/`config` -> `platform` -> `media`/`artwork`/`discord` -> `tray`/`ui` -> `app`/`main`).
+- Reorganized codebase into layered modules (`platform` -> `config`/`model` -> `media`/`artwork`/`discord` -> `tray`/`ui` -> `app`/`main`).
 - Reduced dependency footprint to 7 direct runtime crates (`anyhow`, `lru`, `serde`, `serde_json`, `windows`, `windows-future`, `windows-numerics`) with MSRV `1.88`, strict Clippy lints (`#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`), `deny.toml`, and `.gitattributes`.
 
 ### Reliability & 24/7 Operation
@@ -23,6 +23,10 @@ All notable changes to `rusty-tidal-rpc` are documented in this file.
 - Added in-memory diagnostic ringbuffer, panic hook, and opt-in rotating diagnostic file logging (`%LOCALAPPDATA%\rusty-tidal-rpc\diagnostics.log`).
 
 ### Rich Presence & Flyout UI
+- The settings open on the first start and when the app is started again. Starting a different copy, such as a newer version, replaces the running one.
+- **Start with Windows** follows the file that was started last, so it survives updates that change the file name or folder.
+- Settings written by a newer version stay readable: unknown values fall back to their default without resetting the others.
+- Setting names and hints use plain language, whole rows react to clicks and hovering, the tray tooltip shows the current song or problem, and the flyout shrinks on screens that are too small for it.
 - The built-in Discord Application ID now belongs to this project (`1587273421790908549`) instead of the original upstream project.
 - TIDAL covers and track links now come from the official TIDAL API with your own Client ID and Client Secret, set in the flyout and stored encrypted. TIDAL no longer accepts catalog searches with the previous web client token. Without credentials, the TIDAL provider is skipped.
 - Text fields in the flyout accept `Ctrl+V`, and the status capsule shows why an artwork lookup failed.
