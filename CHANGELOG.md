@@ -2,7 +2,7 @@
 
 All notable changes to `rusty-tidal-rpc` are documented in this file.
 
-## [3.0.0] - Unreleased
+## [3.0.0] - 2026-12-29
 
 First release of this project. Versions 1.x are by Stavros Avramidis, version 2.0.0 is the Rust rewrite by Kaiddd.
 
