@@ -624,12 +624,16 @@ impl<N: UiNotifier> CoordinatorState<N> {
         if result.generation != self.config_generation {
             return;
         }
-        self.artwork_cache.insert_cached(
-            result.key.clone(),
-            result.url.clone(),
-            result.track_url.clone(),
-            result.provider,
-        );
+        if result.url.is_none() && result.error.is_some() {
+            self.artwork_cache.insert_failure(result.key.clone());
+        } else {
+            self.artwork_cache.insert_cached(
+                result.key.clone(),
+                result.url.clone(),
+                result.track_url.clone(),
+                result.provider,
+            );
+        }
         if self.inflight_artwork.as_ref() == Some(&result.key) {
             self.inflight_artwork = None;
         }

@@ -2,7 +2,7 @@ use std::{
     env, fs, io,
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -18,7 +18,9 @@ use crate::{
 
 const CACHE_CAPACITY: usize = 500;
 const ALBUM_CACHE_CAPACITY: usize = 200;
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+const NOT_FOUND_TTL_SECS: u64 = 6 * 60 * 60;
+const INITIAL_FAILURE_RETRY_SECS: u64 = 60;
+const MAX_FAILURE_RETRY_SECS: u64 = 60 * 60;
 const POSITIVE_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 const DISK_CACHE_VERSION: u32 = 1;
 const MAX_DISK_CACHE_BYTES: u64 = 2 * 1024 * 1024;
@@ -59,8 +61,9 @@ struct CacheEntry {
     url: Option<String>,
     track_url: Option<String>,
     provider: Option<ArtworkProvider>,
-    inserted_at: Instant,
     cached_at_unix_secs: u64,
+    ttl_secs: u64,
+    failed_attempts: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -167,14 +170,43 @@ impl ArtworkCache {
             self.insert_album_cover_at(&key, cover_url.clone(), prov, now_secs);
             self.dirty = true;
         }
+        let ttl_secs = if url.is_some() {
+            POSITIVE_CACHE_TTL_SECS
+        } else {
+            NOT_FOUND_TTL_SECS
+        };
         self.cache.put(
             key,
             CacheEntry {
                 url,
                 track_url,
                 provider,
-                inserted_at: Instant::now(),
                 cached_at_unix_secs: now_secs,
+                ttl_secs,
+                failed_attempts: 0,
+            },
+        );
+    }
+
+    /// Remembers a lookup that failed for technical reasons, doubling the retry delay each time.
+    pub(crate) fn insert_failure(&mut self, key: TrackKey) {
+        self.insert_failure_at(key, current_unix_secs());
+    }
+
+    fn insert_failure_at(&mut self, key: TrackKey, now_secs: u64) {
+        let previous_attempts = self
+            .cache
+            .peek(&key)
+            .map_or(0, |entry| entry.failed_attempts);
+        self.cache.put(
+            key,
+            CacheEntry {
+                url: None,
+                track_url: None,
+                provider: None,
+                cached_at_unix_secs: now_secs,
+                ttl_secs: failure_retry_secs(previous_attempts),
+                failed_attempts: previous_attempts.saturating_add(1),
             },
         );
     }
@@ -187,22 +219,17 @@ impl ArtworkCache {
         let Some(entry) = self.cache.get(key) else {
             return CacheLookup::Miss;
         };
-        if let Some(url) = &entry.url {
-            if is_within_ttl(entry.cached_at_unix_secs, now_secs) {
-                return CacheLookup::Hit {
-                    url: Some(url.clone()),
-                    track_url: entry.track_url.clone(),
-                    provider: entry.provider,
-                };
-            }
-        } else if entry.inserted_at.elapsed() < NEGATIVE_CACHE_TTL {
+        if now_secs.saturating_sub(entry.cached_at_unix_secs) < entry.ttl_secs {
             return CacheLookup::Hit {
-                url: None,
-                track_url: None,
-                provider: None,
+                url: entry.url.clone(),
+                track_url: entry.track_url.clone(),
+                provider: entry.provider,
             };
         }
-        let _ = self.cache.pop(key);
+        // Expired failures stay in place so the next attempt can extend its retry delay.
+        if entry.failed_attempts == 0 {
+            let _ = self.cache.pop(key);
+        }
         CacheLookup::Miss
     }
 
@@ -259,21 +286,16 @@ impl ArtworkCache {
         key: &TrackKey,
         album_fallback: bool,
     ) -> CacheLookup {
-        match self.get_cached(key) {
-            hit @ CacheLookup::Hit { .. } => hit,
-            CacheLookup::Miss if album_fallback => {
-                if let Some((url, provider)) = self.get_album_cover(key) {
-                    CacheLookup::Hit {
-                        url: Some(url),
-                        track_url: None,
-                        provider: Some(provider),
-                    }
-                } else {
-                    CacheLookup::Miss
-                }
-            }
-            CacheLookup::Miss => CacheLookup::Miss,
+        let own = self.get_cached(key);
+        if !album_fallback || matches!(own, CacheLookup::Hit { url: Some(_), .. }) {
+            return own;
         }
+        self.get_album_cover(key)
+            .map_or(own, |(url, provider)| CacheLookup::Hit {
+                url: Some(url),
+                track_url: None,
+                provider: Some(provider),
+            })
     }
 
     pub(crate) fn clear(&mut self) {
@@ -342,8 +364,9 @@ impl ArtworkCache {
                     url: Some(entry.url),
                     track_url,
                     provider: Some(entry.provider),
-                    inserted_at: Instant::now(),
                     cached_at_unix_secs: entry.cached_at_unix_secs,
+                    ttl_secs: POSITIVE_CACHE_TTL_SECS,
+                    failed_attempts: 0,
                 },
             );
         }
@@ -421,6 +444,15 @@ impl Default for ArtworkCache {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn failure_retry_secs(previous_attempts: u32) -> u64 {
+    2_u64
+        .checked_pow(previous_attempts)
+        .and_then(|factor| INITIAL_FAILURE_RETRY_SECS.checked_mul(factor))
+        .map_or(MAX_FAILURE_RETRY_SECS, |secs| {
+            secs.min(MAX_FAILURE_RETRY_SECS)
+        })
 }
 
 const fn is_within_ttl(cached_at_unix_secs: u64, now_secs: u64) -> bool {
@@ -510,6 +542,87 @@ mod tests {
                 provider: Some(ArtworkProvider::Itunes),
             }
         );
+    }
+
+    fn sample_key(title: &str) -> TrackKey {
+        TrackKey {
+            title: title.into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+        }
+    }
+
+    const NEGATIVE_HIT: CacheLookup = CacheLookup::Hit {
+        url: None,
+        track_url: None,
+        provider: None,
+    };
+
+    #[test]
+    fn missing_artwork_is_remembered_for_hours() {
+        let mut cache = ArtworkCache::new();
+        let key = sample_key("Unknown");
+        let now = 1_700_000_000;
+        cache.insert_cached_at(key.clone(), None, None, None, now);
+
+        assert_eq!(
+            cache.get_cached_at(&key, now + NOT_FOUND_TTL_SECS - 1),
+            NEGATIVE_HIT
+        );
+        assert_eq!(
+            cache.get_cached_at(&key, now + NOT_FOUND_TTL_SECS),
+            CacheLookup::Miss
+        );
+        assert!(!cache.is_dirty());
+    }
+
+    #[test]
+    fn failed_lookups_back_off_until_a_result_arrives() {
+        let mut cache = ArtworkCache::new();
+        let key = sample_key("Offline");
+        let mut now = 1_700_000_000;
+
+        for delay in [60, 120, 240, 480, 960, 1_920, 3_600, 3_600] {
+            cache.insert_failure_at(key.clone(), now);
+            assert_eq!(cache.get_cached_at(&key, now + delay - 1), NEGATIVE_HIT);
+            now += delay;
+            assert_eq!(cache.get_cached_at(&key, now), CacheLookup::Miss);
+        }
+        assert_eq!(failure_retry_secs(u32::MAX), MAX_FAILURE_RETRY_SECS);
+
+        cache.insert_cached_at(
+            key.clone(),
+            Some("https://example.com/found.jpg".into()),
+            None,
+            Some(ArtworkProvider::Deezer),
+            now,
+        );
+        cache.insert_failure_at(key.clone(), now);
+        assert_eq!(cache.get_cached_at(&key, now + 60), CacheLookup::Miss);
+    }
+
+    #[test]
+    fn album_cover_replaces_remembered_miss() {
+        let mut cache = ArtworkCache::new();
+        let missing = sample_key("Interlude");
+        cache.insert_cached(missing.clone(), None, None, None);
+        assert_eq!(cache.get_cached_with_album(&missing, true), NEGATIVE_HIT);
+
+        cache.insert_cached(
+            sample_key("Single"),
+            Some("https://example.com/album.jpg".into()),
+            None,
+            Some(ArtworkProvider::Tidal),
+        );
+        assert_eq!(
+            cache.get_cached_with_album(&missing, true),
+            CacheLookup::Hit {
+                url: Some("https://example.com/album.jpg".into()),
+                track_url: None,
+                provider: Some(ArtworkProvider::Tidal),
+            }
+        );
+        assert_eq!(cache.get_cached_with_album(&missing, false), NEGATIVE_HIT);
     }
 
     #[test]
