@@ -183,7 +183,11 @@ impl TidalMedia {
             let Ok(source_id) = session.SourceAppUserModelId() else {
                 continue;
             };
-            if !source_id.to_string().to_ascii_lowercase().contains("tidal") {
+            if !source_id
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("tidal")
+            {
                 continue;
             }
 
@@ -237,34 +241,34 @@ impl MediaSource for TidalMedia {
 
         let props_op = session.TryGetMediaPropertiesAsync()?;
         let properties = await_winrt_op(&props_op, WINRT_OP_TIMEOUT)?;
-        let title = properties.Title()?.to_string();
+        let title = properties.Title()?.to_string_lossy();
         if title.trim().is_empty() {
             return Ok(MediaSnapshot::Changing);
         }
 
         let timeline = session.GetTimelineProperties()?;
-        let start_ms = (timeline.StartTime()?.Duration / TICKS_PER_MILLISECOND).max(0);
-        let position_ms = (timeline.Position()?.Duration / TICKS_PER_MILLISECOND - start_ms).max(0);
-        let duration_ms = (timeline.EndTime()?.Duration / TICKS_PER_MILLISECOND - start_ms).max(0);
-        let updated_ticks = timeline.LastUpdatedTime()?.UniversalTime;
+        let start_ms = (timeline.StartTime()?.duration / TICKS_PER_MILLISECOND).max(0);
+        let position_ms = (timeline.Position()?.duration / TICKS_PER_MILLISECOND - start_ms).max(0);
+        let duration_ms = (timeline.EndTime()?.duration / TICKS_PER_MILLISECOND - start_ms).max(0);
+        let updated_ticks = timeline.LastUpdatedTime()?.universal_time;
         let timeline_updated_unix_ms = if updated_ticks > 0 {
             (updated_ticks / TICKS_PER_MILLISECOND - WINDOWS_TO_UNIX_EPOCH_MS).max(0)
         } else {
             0
         };
 
-        let artist = properties.Artist()?.to_string();
-        let album_artist = properties.AlbumArtist()?.to_string();
+        let artist = properties.Artist()?.to_string_lossy();
+        let album_artist = properties.AlbumArtist()?.to_string_lossy();
         let subtitle = properties
             .Subtitle()
-            .map_or_else(|_| String::new(), |s| s.to_string());
+            .map_or_else(|_| String::new(), |s| s.to_string_lossy());
 
         let artist = resolve_display_artist(&artist, &album_artist, &subtitle, &title);
 
         Ok(MediaSnapshot::Track(Track {
             title,
             artist,
-            album: properties.AlbumTitle()?.to_string(),
+            album: properties.AlbumTitle()?.to_string_lossy(),
             state,
             position_ms,
             duration_ms,

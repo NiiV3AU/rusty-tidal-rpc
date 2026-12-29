@@ -33,7 +33,7 @@ pub(crate) fn system_country_code() -> &'static str {
         let _winrt = LocalWinRtGuard::enter();
         let code = windows::Globalization::GeographicRegion::new()
             .and_then(|region| region.CodeTwoLetter())
-            .map(|c| c.to_string())
+            .map(|c| c.to_string_lossy())
             .ok();
 
         if let Some(c) = code
