@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     ffi::c_void,
     mem::size_of,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -30,12 +31,12 @@ use windows::{
             WindowsAndMessaging::{
                 AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
                 DestroyIcon, DestroyMenu, DestroyWindow, GWLP_USERDATA, GetCursorPos,
-                GetWindowLongPtrW, HCURSOR, HICON, HMENU, ICONINFO, MF_CHECKED, MF_SEPARATOR,
-                MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
-                SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN,
-                TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-                WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
-                WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+                GetWindowLongPtrW, HCURSOR, HICON, HMENU, ICONINFO, KillTimer, MF_CHECKED,
+                MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
+                SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW,
+                TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
+                WM_RBUTTONUP, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -51,6 +52,9 @@ const LOGO_TRAY_LIGHT_TASKBAR_SVG: &str = include_str!("../../assets/logo-tray-l
 const TRAY_ICON_SIZE: i32 = 32;
 const TRAY_ICON_ID: u32 = 1;
 const WM_APP_TRAY_ICON: u32 = WM_APP + 10;
+const TIMER_ID_ADD_ICON: usize = 1;
+const ADD_ICON_RETRY_MS: u32 = 2_000;
+const MAX_ADD_ICON_RETRIES: u32 = 30;
 const TRAY_HOST_WINDOW_CLASS: PCWSTR = w!("RustyTidalRpcTrayHost");
 const TRAY_HOST_WINDOW_TITLE: PCWSTR = w!("RustyTidalRpcTrayHost");
 
@@ -85,6 +89,7 @@ struct TrayMenuState {
 
 struct TrayWindowState {
     taskbar_created_msg: u32,
+    remaining_add_retries: Cell<u32>,
     tooltip_utf16: [u16; 128],
     icon_raw: Arc<AtomicIsize>,
     menu_state: Arc<Mutex<TrayMenuState>>,
@@ -180,6 +185,7 @@ impl NativeTray {
 
         let state = Box::new(TrayWindowState {
             taskbar_created_msg,
+            remaining_add_retries: Cell::new(MAX_ADD_ICON_RETRIES),
             tooltip_utf16,
             icon_raw: Arc::clone(&icon_raw),
             menu_state: Arc::clone(&menu_state),
@@ -199,17 +205,13 @@ impl NativeTray {
             icon_synced: false,
         };
 
-        let nid = build_notify_icon_data(
-            hwnd,
-            NIF_MESSAGE | NIF_ICON | NIF_TIP,
-            hicon,
-            &tooltip_utf16,
-        );
-        if !unsafe { Shell_NotifyIconW(NIM_ADD, &raw const nid) }.as_bool() {
-            anyhow::bail!("Shell_NotifyIconW(NIM_ADD) failed");
+        tray.icon_synced = register_icon(hwnd, hicon, &tooltip_utf16);
+        if !tray.icon_synced {
+            diagnostics::log_warn("tray", "Taskbar did not accept the tray icon yet; retrying");
+            unsafe {
+                SetTimer(Some(hwnd), TIMER_ID_ADD_ICON, ADD_ICON_RETRY_MS, None);
+            }
         }
-
-        tray.icon_synced = true;
         Ok(tray)
     }
 
@@ -449,6 +451,34 @@ fn build_notify_icon_data(
     }
 }
 
+fn register_icon(hwnd: HWND, icon: HICON, tooltip_utf16: &[u16; 128]) -> bool {
+    let flags = if icon.is_invalid() {
+        NIF_MESSAGE | NIF_TIP
+    } else {
+        NIF_MESSAGE | NIF_ICON | NIF_TIP
+    };
+    let nid = build_notify_icon_data(hwnd, flags, icon, tooltip_utf16);
+    unsafe { Shell_NotifyIconW(NIM_ADD, &raw const nid) }.as_bool()
+        || unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const nid) }.as_bool()
+}
+
+fn retry_register_icon(hwnd: HWND, state: &TrayWindowState) {
+    let remaining = state.remaining_add_retries.get().saturating_sub(1);
+    state.remaining_add_retries.set(remaining);
+    let icon = HICON(state.icon_raw.load(Ordering::Acquire) as *mut c_void);
+    let registered = register_icon(hwnd, icon, &state.tooltip_utf16);
+    if registered {
+        diagnostics::log_info("tray", "Tray icon registered after retry");
+    } else if remaining == 0 {
+        diagnostics::log_error("tray", "Giving up on the tray icon until Explorer restarts");
+    }
+    if registered || remaining == 0 {
+        unsafe {
+            let _ = KillTimer(Some(hwnd), TIMER_ID_ADD_ICON);
+        }
+    }
+}
+
 fn query_tray_rect(hwnd: HWND, cursor_fallback: Option<POINT>) -> (i32, i32, i32, i32) {
     let identifier = NOTIFYICONIDENTIFIER {
         cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
@@ -607,22 +637,18 @@ fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
     };
 
     if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-        let raw_icon = state.icon_raw.load(Ordering::Acquire);
-        let hicon = HICON(raw_icon as *mut c_void);
-        let flags = if hicon.is_invalid() {
-            NIF_MESSAGE | NIF_TIP
-        } else {
-            NIF_MESSAGE | NIF_ICON | NIF_TIP
-        };
-        let nid = build_notify_icon_data(hwnd, flags, hicon, &state.tooltip_utf16);
-        if !unsafe { Shell_NotifyIconW(NIM_ADD, &raw const nid) }.as_bool()
-            && !unsafe { Shell_NotifyIconW(NIM_MODIFY, &raw const nid) }.as_bool()
-        {
+        let icon = HICON(state.icon_raw.load(Ordering::Acquire) as *mut c_void);
+        if !register_icon(hwnd, icon, &state.tooltip_utf16) {
             diagnostics::log_warn(
                 "tray",
                 "Failed to re-register tray icon on TaskbarCreated broadcast",
             );
         }
+        return LRESULT(0);
+    }
+
+    if msg == WM_TIMER && wparam.0 == TIMER_ID_ADD_ICON {
+        retry_register_icon(hwnd, state);
         return LRESULT(0);
     }
 
@@ -705,6 +731,7 @@ mod tests {
         let (action_tx, action_rx) = channel();
         let state = Box::new(TrayWindowState {
             taskbar_created_msg: 0,
+            remaining_add_retries: Cell::new(0),
             tooltip_utf16: [0; 128],
             icon_raw: Arc::default(),
             menu_state: Arc::default(),
