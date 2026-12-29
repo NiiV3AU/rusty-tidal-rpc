@@ -34,8 +34,8 @@ use windows::{
                 MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
                 SetForegroundWindow, SetMenuDefaultItem, SetWindowLongPtrW, TPM_BOTTOMALIGN,
                 TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
-                WM_APP, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WNDCLASS_STYLES,
-                WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+                WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+                WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -626,6 +626,11 @@ fn tray_wnd_proc_inner(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> 
         return LRESULT(0);
     }
 
+    if msg == WM_CLOSE {
+        (state.on_action)(TrayAction::Quit);
+        return LRESULT(0);
+    }
+
     if msg == WM_APP_TRAY_ICON {
         match lparam.0 as u32 {
             WM_LBUTTONUP => {
@@ -660,6 +665,10 @@ unsafe extern "system" fn tray_wnd_proc(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::channel;
+
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
+
     use super::*;
 
     const fn get_pixel(rgba: &[u8], x: usize, y: usize) -> [u8; 4] {
@@ -670,6 +679,46 @@ mod tests {
             rgba[offset + 2],
             rgba[offset + 3],
         ]
+    }
+
+    #[test]
+    fn close_request_quits_instead_of_destroying_the_host_window() {
+        let hinstance = HINSTANCE::from(unsafe { GetModuleHandleW(None) }.expect("module handle"));
+        register_tray_window_class(hinstance).expect("window class");
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                TRAY_HOST_WINDOW_CLASS,
+                TRAY_HOST_WINDOW_TITLE,
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .expect("host window");
+        let (action_tx, action_rx) = channel();
+        let state = Box::new(TrayWindowState {
+            taskbar_created_msg: 0,
+            tooltip_utf16: [0; 128],
+            icon_raw: Arc::default(),
+            menu_state: Arc::default(),
+            on_action: Box::new(move |action| {
+                let _ = action_tx.send(action);
+            }),
+        });
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize) };
+
+        unsafe { SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
+
+        assert_eq!(action_rx.try_recv(), Ok(TrayAction::Quit));
+        assert!(unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        unsafe { DestroyWindow(hwnd) }.expect("destroy host window");
     }
 
     #[test]

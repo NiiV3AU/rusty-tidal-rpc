@@ -46,8 +46,8 @@ use windows::{
                 KillTimer, LoadCursorW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW,
                 PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
                 SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-                ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CREATE, WM_DESTROY,
-                WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE,
+                WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
                 WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST,
                 WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_TIMER,
                 WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
@@ -759,6 +759,14 @@ impl FlyoutState {
                     ..Default::default()
                 }
             }
+            WM_CLOSE => {
+                self.reset_state_on_hide();
+                WindowAction {
+                    lresult: Some(LRESULT(0)),
+                    hide_window: true,
+                    ..Default::default()
+                }
+            }
             WM_QUERYENDSESSION => WindowAction {
                 lresult: Some(LRESULT(1)),
                 ..Default::default()
@@ -1428,6 +1436,39 @@ impl Drop for FlyoutWindow {
             unsafe {
                 let _ = DestroyWindow(self.hwnd);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsWindow, SC_CLOSE, SendMessageW, WM_SYSCOMMAND,
+    };
+
+    use super::*;
+
+    fn hidden_flyout() -> FlyoutWindow {
+        FlyoutWindow::new(
+            AppConfig::default(),
+            Arc::new(RwLock::new(UiStatusSnapshot::default())),
+            channel().0,
+            Arc::new(AtomicBool::new(true)),
+        )
+        .expect("flyout window")
+    }
+
+    #[test]
+    fn close_requests_keep_the_flyout_window_alive() {
+        let flyout = hidden_flyout();
+        for (msg, wparam) in [
+            (WM_CLOSE, WPARAM(0)),
+            (WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize)),
+        ] {
+            unsafe { SendMessageW(flyout.hwnd, msg, Some(wparam), Some(LPARAM(0))) };
+            assert!(unsafe { IsWindow(Some(flyout.hwnd)) }.as_bool());
         }
     }
 }
