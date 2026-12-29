@@ -17,7 +17,7 @@ use windows::{
         },
         Storage::FileSystem::{
             CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
-            OPEN_EXISTING, ReadFile, WriteFile,
+            OPEN_EXISTING, ReadFile, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
         },
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
@@ -496,7 +496,10 @@ fn open_overlapped_pipe(path: &str) -> Result<HandleGuard> {
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+                FILE_ATTRIBUTE_NORMAL
+                    | FILE_FLAG_OVERLAPPED
+                    | SECURITY_SQOS_PRESENT
+                    | SECURITY_IDENTIFICATION,
                 None,
             )
         } {
