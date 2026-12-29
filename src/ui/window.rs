@@ -1223,16 +1223,17 @@ unsafe extern "system" fn flyout_wnd_proc(
 ) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-        let ptr = cs.lpCreateParams.cast::<RefCell<FlyoutState>>();
-        if let Some(cell) = unsafe { ptr.as_ref() }
-            && let Ok(mut state) = cell.try_borrow_mut()
-        {
-            state.hwnd = hwnd;
+        let pending = cs.lpCreateParams.cast::<PendingFlyoutState>();
+        // SAFETY: `FlyoutWindow::new` passes a pointer to its local `PendingFlyoutState`, which
+        // outlives the `CreateWindowExW` call that sends this message.
+        if let Some(mut state) = unsafe { pending.as_mut() }.and_then(Option::take) {
+            state.get_mut().hwnd = hwnd;
+            // From here on the window owns the state and frees it on WM_NCDESTROY.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            }
         }
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-            return DefWindowProcW(hwnd, msg, wparam, lparam);
-        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
     if msg == WM_NCDESTROY {
@@ -1299,6 +1300,9 @@ fn register_window_class() -> WinResult<()> {
     Ok(())
 }
 
+/// State handed to `CreateWindowExW`; the window takes it out once `WM_NCCREATE` arrives.
+type PendingFlyoutState = Option<Box<RefCell<FlyoutState>>>;
+
 #[derive(Debug)]
 pub(crate) struct FlyoutWindow {
     hwnd: HWND,
@@ -1338,7 +1342,7 @@ impl FlyoutWindow {
         let cursor_ibeam = unsafe { LoadCursorW(None, IDC_IBEAM).unwrap_or(cursor_arrow) };
         let cursor_not_allowed = unsafe { LoadCursorW(None, IDC_NO).unwrap_or(cursor_arrow) };
 
-        let state = Box::new(RefCell::new(FlyoutState {
+        let mut pending_state: PendingFlyoutState = Some(Box::new(RefCell::new(FlyoutState {
             hwnd: HWND::default(),
             d2d_factory,
             dwrite_factory,
@@ -1367,8 +1371,7 @@ impl FlyoutWindow {
             suppressed_tray_reopen_until: None,
             last_error_notice: None,
             last_error_control: None,
-        }));
-        let state_ptr = Box::into_raw(state);
+        })));
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1383,16 +1386,10 @@ impl FlyoutWindow {
                 None,
                 None,
                 None,
-                Some(state_ptr.cast()),
+                Some((&raw mut pending_state).cast_const().cast()),
             )
-        };
-
-        let Ok(hwnd) = hwnd else {
-            unsafe {
-                drop(Box::from_raw(state_ptr));
-            }
-            anyhow::bail!("failed to create flyout window");
-        };
+        }
+        .context("failed to create flyout window")?;
 
         apply_dwm_window_style(hwnd);
 
