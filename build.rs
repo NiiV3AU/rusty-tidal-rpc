@@ -38,6 +38,20 @@ fn find_rc_exe() -> Option<PathBuf> {
     None
 }
 
+fn write_version_header(path: &Path) -> Result<(), Box<dyn Error>> {
+    let major = env::var("CARGO_PKG_VERSION_MAJOR")?;
+    let minor = env::var("CARGO_PKG_VERSION_MINOR")?;
+    let patch = env::var("CARGO_PKG_VERSION_PATCH")?;
+    let full = env::var("CARGO_PKG_VERSION")?;
+    std::fs::write(
+        path,
+        format!(
+            "#define APP_VERSION_NUMBER {major},{minor},{patch},0\n#define APP_VERSION_STRING \"{full}\"\n"
+        ),
+    )?;
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=assets/app-icon.rc");
     println!("cargo:rerun-if-changed=assets/app-icon.ico");
@@ -50,9 +64,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let rc_file = manifest_dir.join("assets").join("app-icon.rc");
     let out_dir = PathBuf::from(env::var("OUT_DIR")?);
     let res_file = out_dir.join("app-icon.res");
+    write_version_header(&out_dir.join("version.h"))?;
 
     if let Some(rc_exe) = find_rc_exe() {
         let status = Command::new(&rc_exe)
+            .arg("/i")
+            .arg(&out_dir)
             .arg("/fo")
             .arg(&res_file)
             .arg(&rc_file)
