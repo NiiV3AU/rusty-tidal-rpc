@@ -27,7 +27,7 @@ use platform::{
     branding::{APP_DISPLAY_NAME, SINGLE_INSTANCE_MUTEX},
     diagnostics, instance,
 };
-use tray::{NativeTray, TrayAction, TrayStatus};
+use tray::{NativeTray, TrayAction, TrayStatus, WM_APP_TRAY_MENU_CLOSED};
 use ui::Win32UiNotifier;
 use windows::Win32::UI::{
     HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
@@ -227,7 +227,8 @@ fn run_message_loop(
 ) {
     let mut message = MSG::default();
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
-        if message.message == ui::WM_APP_THEME_CHANGED {
+        let menu_closed = message.message == WM_APP_TRAY_MENU_CLOSED;
+        if menu_closed || message.message == ui::WM_APP_THEME_CHANGED {
             let is_light = config::is_system_light_theme();
             if is_light != current_light_theme {
                 current_light_theme = is_light;
@@ -238,7 +239,8 @@ fn run_message_loop(
                     );
                 }
             }
-        } else if message.message == ui::WM_APP_STATE_CHANGED {
+        }
+        if menu_closed || message.message == ui::WM_APP_STATE_CHANGED {
             sync_tray_from_state(
                 tray,
                 status_snapshot,

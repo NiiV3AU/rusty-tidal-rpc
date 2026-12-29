@@ -35,8 +35,8 @@ use windows::{
                 MF_SEPARATOR, MF_STRING, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
                 SetForegroundWindow, SetMenuDefaultItem, SetTimer, SetWindowLongPtrW,
                 TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-                TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
-                WM_RBUTTONUP, WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+                TrackPopupMenuEx, WM_APP, WM_CLOSE, WM_LBUTTONUP, WM_NCDESTROY, WM_RBUTTONUP,
+                WM_TIMER, WNDCLASS_STYLES, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -52,6 +52,8 @@ const LOGO_TRAY_LIGHT_TASKBAR_SVG: &str = include_str!("../../assets/logo-tray-l
 const TRAY_ICON_SIZE: i32 = 32;
 const TRAY_ICON_ID: u32 = 1;
 const WM_APP_TRAY_ICON: u32 = WM_APP + 10;
+/// Posted after the context menu closes, because its message loop bypasses the main loop.
+pub(crate) const WM_APP_TRAY_MENU_CLOSED: u32 = WM_APP + 11;
 const TIMER_ID_ADD_ICON: usize = 1;
 const ADD_ICON_RETRY_MS: u32 = 2_000;
 const MAX_ADD_ICON_RETRIES: u32 = 30;
@@ -564,7 +566,7 @@ fn show_context_menu(hwnd: HWND, state: &TrayWindowState) {
         (TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_BOTTOMALIGN | TPM_LEFTALIGN).0;
     let selected = unsafe { TrackPopupMenuEx(hmenu, flags, cursor.x, cursor.y, hwnd, None) };
     unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(hwnd), WM_APP_TRAY_MENU_CLOSED, WPARAM(0), LPARAM(0));
     }
 
     drop(menu_guard);
