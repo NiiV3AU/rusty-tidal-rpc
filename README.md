@@ -77,9 +77,10 @@ TIDAL covers and direct track links come from the official TIDAL API, which requ
 The Client Secret is stored encrypted for your Windows user (DPAPI) and is never shown again. To remove it, select the field, press `Del`, then `Enter`. TIDAL's [Developer Terms](https://developer.tidal.com/documentation/guidelines/guidelines-developer-terms) apply to your credentials and allow non-commercial use only.
 
 ### Custom Discord Application ID (Optional)
-Out of the box, `rusty-tidal-rpc` works zero-config using the built-in TIDAL Discord Application ID (`584458858731405315`). This ID comes from the original upstream project and is not controlled by this fork, so its name or images may change or stop working. Set your own ID if you depend on it.
-For custom branding/assets in Discord Developer Portal (`tidal`, `play`, `pause`), you can either:
-1. Enter your numeric Discord Application ID directly in the **Discord App ID** input field inside the flyout (`17–20` digits; leave blank to revert to the built-in ID), or
+Out of the box, `rusty-tidal-rpc` works zero-config using this project's own Discord Application ID (`1587273421790908549`). It is unofficial and not affiliated with TIDAL.
+
+To show a different name and icon in Discord, create your own application in the Discord Developer Portal, then either:
+1. Enter your numeric Discord Application ID directly in the **Discord App ID** input field inside the flyout (`17–20` digits; leave blank to revert to the built-in ID). Upload the Rich Presence art assets `tidal`, `play` and `pause` for this, or
 2. Override it for a launch via environment variable when no flyout override is saved:
 
 ```powershell

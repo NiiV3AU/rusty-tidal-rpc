@@ -14,7 +14,10 @@ use crate::{
         PlaybackState, Track, TrackKey, is_valid_artwork_url, is_valid_field_url,
         is_valid_track_url,
     },
-    platform::{branding::DEFAULT_DISCORD_APP_ID, diagnostics},
+    platform::{
+        branding::{DEFAULT_DISCORD_APP_ID, UPSTREAM_DISCORD_APP_ID},
+        diagnostics,
+    },
 };
 
 const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
@@ -385,7 +388,7 @@ fn uses_custom_assets(config: &AppConfig) -> bool {
     config
         .discord_app_id
         .as_deref()
-        .is_some_and(|id| id != DEFAULT_DISCORD_APP_ID)
+        .is_some_and(|id| ![DEFAULT_DISCORD_APP_ID, UPSTREAM_DISCORD_APP_ID].contains(&id))
 }
 
 fn build_timestamps(
@@ -956,11 +959,13 @@ mod tests {
 
         assert!(build_assets(&track, &default_cfg, None).is_none());
 
-        let legacy_explicit_cfg = AppConfig {
-            discord_app_id: Some(DEFAULT_DISCORD_APP_ID.into()),
-            ..AppConfig::default()
-        };
-        assert!(build_assets(&track, &legacy_explicit_cfg, None).is_none());
+        for known_id in [DEFAULT_DISCORD_APP_ID, UPSTREAM_DISCORD_APP_ID] {
+            let explicit_cfg = AppConfig {
+                discord_app_id: Some(known_id.into()),
+                ..AppConfig::default()
+            };
+            assert!(build_assets(&track, &explicit_cfg, None).is_none());
+        }
 
         track.artwork_url = Some("https://resources.tidal.com/images/cover.jpg".into());
         let default_art = build_assets(&track, &default_cfg, None).expect("artwork assets present");

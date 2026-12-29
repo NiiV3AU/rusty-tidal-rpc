@@ -1,7 +1,8 @@
 use windows::core::{PCWSTR, w};
 
 pub(crate) const APP_DISPLAY_NAME: &str = "Rusty TIDAL RPC";
-pub(crate) const DEFAULT_DISCORD_APP_ID: &str = "584458858731405315";
+pub(crate) const DEFAULT_DISCORD_APP_ID: &str = "1587273421790908549";
+pub(crate) const UPSTREAM_DISCORD_APP_ID: &str = "584458858731405315";
 pub(crate) const USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"));
 pub(crate) const DIAGNOSTICS_DIR_NAME: &str = "rusty-tidal-rpc";
 

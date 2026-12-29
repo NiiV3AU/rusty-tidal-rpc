@@ -23,6 +23,7 @@ All notable changes to `rusty-tidal-rpc` are documented in this file.
 - Added in-memory diagnostic ringbuffer, panic hook, and opt-in rotating diagnostic file logging (`%LOCALAPPDATA%\rusty-tidal-rpc\diagnostics.log`).
 
 ### Rich Presence & Flyout UI
+- The built-in Discord Application ID now belongs to this project (`1587273421790908549`) instead of the original upstream project.
 - TIDAL covers and track links now come from the official TIDAL API with your own Client ID and Client Secret, set in the flyout and stored encrypted. TIDAL no longer accepts catalog searches with the previous web client token. Without credentials, the TIDAL provider is skipped.
 - Text fields in the flyout accept `Ctrl+V`, and the status capsule shows why an artwork lookup failed.
 - Added TIDAL artwork resolution up to `1280x1280`, direct track button URLs, same-album cover reuse, bounded 7-day disk cache (`artwork-cache.json`), and `1.5s` distinct-track skip cooldown.
