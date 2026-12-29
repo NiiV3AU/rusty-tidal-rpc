@@ -712,7 +712,11 @@ impl<N: UiNotifier> CoordinatorState<N> {
                 if self.discord.is_connected() {
                     push(RESYNC_INTERVAL);
                 } else {
-                    push(INITIAL_RETRY_BACKOFF);
+                    push(
+                        self.discord
+                            .reconnect_delay()
+                            .max(Duration::from_millis(50)),
+                    );
                 }
             }
         }

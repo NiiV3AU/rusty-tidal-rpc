@@ -18,13 +18,42 @@ use crate::{
 };
 
 const RESYNC_INTERVAL: Duration = Duration::from_secs(15);
+const INITIAL_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(15);
 const MIN_PUBLISH_INTERVAL: Duration = Duration::from_millis(1_500);
 const SEEK_DRIFT_THRESHOLD_MS: u64 = 2_000;
 const MAX_FIELD_URL_LEN: usize = 256;
 const MAX_BUTTON_URL_LEN: usize = 512;
 
+/// Spaces out connection attempts while Discord is not reachable.
+#[derive(Debug)]
+struct ReconnectBackoff {
+    next_attempt: Option<Instant>,
+    delay: Duration,
+}
+
+impl ReconnectBackoff {
+    const fn new() -> Self {
+        Self {
+            next_attempt: None,
+            delay: INITIAL_RECONNECT_DELAY,
+        }
+    }
+
+    fn remaining(&self, now: Instant) -> Duration {
+        self.next_attempt
+            .map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.next_attempt = Some(now + self.delay);
+        self.delay = (self.delay * 2).min(MAX_RECONNECT_DELAY);
+    }
+}
+
 pub(crate) struct DiscordPresence {
     client: DiscordIpcClient,
+    reconnect: ReconnectBackoff,
     default_app_id: String,
     active_app_id: String,
     connected: bool,
@@ -42,6 +71,7 @@ impl DiscordPresence {
     pub(crate) fn new(app_id: String) -> Self {
         Self {
             client: DiscordIpcClient::new(&app_id),
+            reconnect: ReconnectBackoff::new(),
             default_app_id: app_id.clone(),
             active_app_id: app_id,
             connected: false,
@@ -72,6 +102,11 @@ impl DiscordPresence {
 
     pub(crate) fn deferred_publish_delay(&self) -> Option<Duration> {
         self.deferred_publish_delay_at(Instant::now())
+    }
+
+    /// Time until the next connection attempt is allowed.
+    pub(crate) fn reconnect_delay(&self) -> Duration {
+        self.reconnect.remaining(Instant::now())
     }
 
     fn deferred_publish_delay_at(&self, now: Instant) -> Option<Duration> {
@@ -152,6 +187,7 @@ impl DiscordPresence {
             && track.timeline_updated_unix_ms > 0)
             .then_some(now_ms - position_ms);
 
+        self.probe_connection(now_instant);
         if !self.should_update(&snapshot, now_instant, current_start_unix_ms) {
             self.deferred_publish_deadline = None;
             return;
@@ -163,7 +199,7 @@ impl DiscordPresence {
             return;
         }
 
-        if !self.ensure_connected() {
+        if !self.ensure_connected(now_instant) {
             self.deferred_publish_deadline = None;
             return;
         }
@@ -171,14 +207,12 @@ impl DiscordPresence {
         let activity = build_activity(track, config, now_ms, position_ms, current_start_unix_ms);
 
         if let Err(error) = self.client.set_activity(&activity) {
-            diagnostics::log_warn("discord", &format!("Discord update failed: {error}"));
-            self.connected = false;
-            self.reset_state();
-            self.last_ipc_publish = None;
-            self.client.close();
+            diagnostics::log_warn("discord", &format!("Discord update failed: {error:#}"));
+            self.drop_connection();
+            self.reconnect.record_failure(now_instant);
             return;
         }
-
+        self.reconnect = ReconnectBackoff::new();
         self.log_rejection();
 
         self.last_snapshot = Some(snapshot);
@@ -199,6 +233,30 @@ impl DiscordPresence {
         if had_active {
             diagnostics::log_info("discord", "Cleared Discord activity");
         }
+    }
+
+    /// Notices a closed pipe while nothing is published, for example during a long pause.
+    fn probe_connection(&mut self, now: Instant) {
+        let quiet_for_long = self
+            .last_update
+            .is_some_and(|last| now.saturating_duration_since(last) >= RESYNC_INTERVAL);
+        if !self.connected || !quiet_for_long {
+            return;
+        }
+        match self.client.poll() {
+            Ok(()) => self.log_rejection(),
+            Err(error) => {
+                diagnostics::log_warn("discord", &format!("Discord connection lost: {error:#}"));
+                self.drop_connection();
+            }
+        }
+    }
+
+    fn drop_connection(&mut self) {
+        self.connected = false;
+        self.reset_state();
+        self.last_ipc_publish = None;
+        self.client.close();
     }
 
     fn log_rejection(&mut self) {
@@ -233,6 +291,7 @@ impl DiscordPresence {
         self.last_ipc_publish = None;
         self.last_connect_error_logged = None;
         self.last_rejection_logged = None;
+        self.reconnect = ReconnectBackoff::new();
         self.client = DiscordIpcClient::new(&effective_app_id);
         self.active_app_id = effective_app_id;
     }
@@ -262,10 +321,14 @@ impl DiscordPresence {
         (now < deadline).then_some(deadline)
     }
 
-    fn ensure_connected(&mut self) -> bool {
+    fn ensure_connected(&mut self, now: Instant) -> bool {
         if self.connected {
             return true;
         }
+        if !self.reconnect.remaining(now).is_zero() {
+            return false;
+        }
+        let started = Instant::now();
         match self.client.connect() {
             Ok(()) => {
                 self.connected = true;
@@ -284,6 +347,7 @@ impl DiscordPresence {
                     diagnostics::log_warn("discord", &format!("Discord IPC connect failed: {msg}"));
                     self.last_connect_error_logged = Some(msg);
                 }
+                self.reconnect.record_failure(now + started.elapsed());
                 false
             }
         }
@@ -525,7 +589,12 @@ fn percent_encode(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::thread::{self, JoinHandle};
+
+    use super::{
+        ipc::test_server::{PipeServer, unique_pipe_prefix},
+        *,
+    };
 
     fn sample_track(title: &str, artist: &str) -> Track {
         Track {
@@ -709,6 +778,80 @@ mod tests {
         presence.connected = false;
 
         assert!(presence.should_update(&snap, t0 + Duration::from_secs(2), None));
+    }
+
+    fn presence_on(pipe_prefix: &str) -> DiscordPresence {
+        let mut presence = DiscordPresence::new(DEFAULT_DISCORD_APP_ID.into());
+        presence.client = DiscordIpcClient::with_pipe_prefix(DEFAULT_DISCORD_APP_ID, pipe_prefix);
+        presence
+    }
+
+    fn accept_in_background(server: PipeServer) -> JoinHandle<PipeServer> {
+        thread::spawn(move || {
+            server.accept_handshake();
+            server
+        })
+    }
+
+    #[test]
+    fn discord_restart_during_pause_is_noticed_and_activity_republished() {
+        let prefix = unique_pipe_prefix();
+        let mut presence = presence_on(&prefix);
+        let mut track = sample_track("Song", "Artist");
+        track.state = PlaybackState::Paused;
+        let config = AppConfig::default();
+        let t0 = Instant::now();
+
+        let first = accept_in_background(PipeServer::listen(&prefix, 0));
+        presence.publish_at(&track, &config, t0, 1_000_000);
+        let first = first.join().expect("first server");
+        assert!(presence.is_connected());
+        assert_eq!(first.read().1["cmd"], "SET_ACTIVITY");
+
+        presence.publish_at(&track, &config, t0 + Duration::from_secs(16), 1_016_000);
+        assert!(presence.is_connected());
+
+        drop(first);
+        let second = accept_in_background(PipeServer::listen(&prefix, 0));
+        presence.publish_at(&track, &config, t0 + Duration::from_secs(32), 1_032_000);
+        let second = second.join().expect("second server");
+        assert!(presence.is_connected());
+        assert_eq!(
+            second.read().1["args"]["activity"]["details"],
+            track.title.as_str()
+        );
+    }
+
+    #[test]
+    fn reconnect_attempts_back_off_while_discord_is_missing() {
+        let prefix = unique_pipe_prefix();
+        let mut presence = presence_on(&prefix);
+        let track = sample_track("Song", "Artist");
+        let config = AppConfig::default();
+        let mut now = Instant::now();
+
+        for expected_secs in [2, 4, 8, 15, 15] {
+            presence.publish_at(&track, &config, now, 1_000_000);
+            assert!(!presence.is_connected());
+            let delay = presence.reconnect.remaining(now);
+            assert!(delay >= Duration::from_secs(expected_secs));
+            assert!(delay < Duration::from_secs(expected_secs + 1));
+            now += delay;
+        }
+
+        let server = accept_in_background(PipeServer::listen(&prefix, 0));
+        presence.publish_at(
+            &track,
+            &config,
+            now.checked_sub(Duration::from_secs(1)).expect("instant"),
+            1_000_000,
+        );
+        assert!(!presence.is_connected(), "retry must wait for the backoff");
+
+        presence.publish_at(&track, &config, now, 1_000_000);
+        server.join().expect("server thread");
+        assert!(presence.is_connected());
+        assert_eq!(presence.reconnect_delay(), Duration::ZERO);
     }
 
     #[test]
