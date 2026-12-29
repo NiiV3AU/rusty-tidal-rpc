@@ -418,6 +418,16 @@ impl FlyoutState {
         }
     }
 
+    fn quit(&self) -> WindowAction {
+        self.running.store(false, Ordering::SeqCst);
+        let _ = self.event_tx.send(AppEvent::Shutdown);
+        WindowAction {
+            lresult: Some(LRESULT(0)),
+            quit_code: Some(0),
+            ..Default::default()
+        }
+    }
+
     fn focus_text_input(&mut self, control: ControlId, keyboard_focus: bool) -> bool {
         self.focused_control = keyboard_focus.then_some(control);
         if self.active_text_input_control() == Some(control) {
@@ -518,13 +528,7 @@ impl FlyoutState {
                 self.save_and_broadcast_config(Some(control));
             }
             ControlId::QuitButton => {
-                self.running.store(false, Ordering::SeqCst);
-                let _ = self.event_tx.send(AppEvent::Shutdown);
-                return Some(WindowAction {
-                    lresult: Some(LRESULT(0)),
-                    quit_code: Some(0),
-                    ..Default::default()
-                });
+                return Some(self.quit());
             }
             _ => {}
         }
@@ -792,6 +796,10 @@ impl FlyoutState {
                 }
             }
             WM_CLOSE => {
+                // Only other programs, such as `taskkill`, can close the hidden flyout.
+                if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                    return self.quit();
+                }
                 self.reset_state_on_hide();
                 WindowAction {
                     lresult: Some(LRESULT(0)),
@@ -805,13 +813,7 @@ impl FlyoutState {
             },
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
-                    self.running.store(false, Ordering::SeqCst);
-                    let _ = self.event_tx.send(AppEvent::Shutdown);
-                    return WindowAction {
-                        lresult: Some(LRESULT(0)),
-                        quit_code: Some(0),
-                        ..Default::default()
-                    };
+                    return self.quit();
                 }
                 WindowAction {
                     lresult: Some(LRESULT(0)),
@@ -1484,40 +1486,69 @@ mod tests {
     use std::sync::mpsc::channel;
 
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsWindow, SC_CLOSE, SendMessageW, WM_SYSCOMMAND,
+        IsWindow, SC_CLOSE, SW_SHOWNOACTIVATE, SendMessageW, WM_SYSCOMMAND,
     };
 
     use super::*;
 
-    fn hidden_flyout() -> FlyoutWindow {
+    fn hidden_flyout(running: &Arc<AtomicBool>) -> FlyoutWindow {
         FlyoutWindow::new(
             AppConfig::default(),
             Arc::new(RwLock::new(UiStatusSnapshot::default())),
             channel().0,
-            Arc::new(AtomicBool::new(true)),
+            Arc::clone(running),
         )
         .expect("flyout window")
     }
 
-    #[test]
-    fn close_requests_keep_the_flyout_window_alive() {
-        let flyout = hidden_flyout();
-        for (msg, wparam) in [
-            (WM_CLOSE, WPARAM(0)),
-            (WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize)),
-        ] {
-            unsafe { SendMessageW(flyout.hwnd, msg, Some(wparam), Some(LPARAM(0))) };
-            assert!(unsafe { IsWindow(Some(flyout.hwnd)) }.as_bool());
+    fn show_offscreen(flyout: &FlyoutWindow) {
+        unsafe {
+            SetWindowPos(
+                flyout.hwnd,
+                None,
+                -10_000,
+                -10_000,
+                WIDTH as i32,
+                HEIGHT as i32,
+                SWP_NOACTIVATE,
+            )
+            .expect("move flyout off-screen");
+            let _ = ShowWindow(flyout.hwnd, SW_SHOWNOACTIVATE);
         }
     }
 
     #[test]
+    fn closing_the_hidden_flyout_quits_the_app() {
+        let running = Arc::new(AtomicBool::new(true));
+        let flyout = hidden_flyout(&running);
+        unsafe { SendMessageW(flyout.hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(!running.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn closing_the_visible_flyout_only_hides_it() {
+        let running = Arc::new(AtomicBool::new(true));
+        let flyout = hidden_flyout(&running);
+        for (msg, wparam) in [
+            (WM_CLOSE, WPARAM(0)),
+            (WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize)),
+        ] {
+            show_offscreen(&flyout);
+            unsafe { SendMessageW(flyout.hwnd, msg, Some(wparam), Some(LPARAM(0))) };
+            assert!(unsafe { IsWindow(Some(flyout.hwnd)) }.as_bool());
+            assert!(!unsafe { IsWindowVisible(flyout.hwnd) }.as_bool());
+        }
+        assert!(running.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn hiding_releases_graphics_and_the_flyout_can_paint_again() {
-        let flyout = hidden_flyout();
+        let flyout = hidden_flyout(&Arc::new(AtomicBool::new(true)));
         let state = unsafe {
             &*(GetWindowLongPtrW(flyout.hwnd, GWLP_USERDATA) as *const RefCell<FlyoutState>)
         };
         for _ in 0..2 {
+            show_offscreen(&flyout);
             state.borrow_mut().paint();
             assert!(state.borrow().render_resources.is_some());
             unsafe { SendMessageW(flyout.hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
