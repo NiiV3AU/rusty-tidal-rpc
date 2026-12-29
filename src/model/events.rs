@@ -43,6 +43,8 @@ pub(crate) enum DiscordConnectionState {
     IdleCleared,
     PausedCleared,
     Disabled,
+    /// The background coordinator ended unexpectedly.
+    Stopped,
 }
 
 #[derive(Clone, Debug)]

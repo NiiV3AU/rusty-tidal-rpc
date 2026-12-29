@@ -12,17 +12,18 @@ mod tray;
 mod ui;
 
 use std::{
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, RwLock,
+        Arc, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::{channel, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::Duration,
 };
 
 use anyhow::Result;
-use model::{AppEvent, DiscordConnectionState, PlaybackState, UiStatusSnapshot};
+use model::{AppEvent, DiscordConnectionState, PlaybackState, UiNotifier, UiStatusSnapshot};
 use platform::{
     branding::{APP_DISPLAY_NAME, SINGLE_INSTANCE_MUTEX},
     diagnostics, instance,
@@ -34,9 +35,77 @@ use windows::Win32::UI::{
     WindowsAndMessaging::{DispatchMessageW, GetMessageW, MSG, PostQuitMessage, TranslateMessage},
 };
 
-const SHUTDOWN_CLEAR_TIMEOUT: Duration = Duration::from_millis(300);
+/// Longest time to wait for clearing the Discord activity and saving the cache on exit.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+
+struct CoordinatorThread {
+    handle: JoinHandle<()>,
+    finished: Receiver<()>,
+}
+
+impl CoordinatorThread {
+    fn spawn(
+        running: Arc<AtomicBool>,
+        status_snapshot: Arc<RwLock<UiStatusSnapshot>>,
+        notifier: Win32UiNotifier,
+        event_rx: Receiver<AppEvent>,
+        event_tx: Sender<AppEvent>,
+        config: config::AppConfig,
+    ) -> Self {
+        let (finished_tx, finished) = channel();
+        let handle = thread::spawn(move || {
+            // Dropped when the thread ends for any reason, which disconnects `finished`.
+            let _finished_tx = finished_tx;
+            let outcome = catch_unwind(AssertUnwindSafe(|| {
+                app::coordinator::run_rpc(
+                    Arc::clone(&running),
+                    Arc::clone(&status_snapshot),
+                    notifier,
+                    event_rx,
+                    event_tx,
+                    config,
+                )
+            }));
+            match outcome {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    diagnostics::log_error("app", &format!("TIDAL RPC stopped: {error:#}"));
+                }
+                Err(_) => diagnostics::log_error("app", "TIDAL RPC stopped after a panic"),
+            }
+            if running.load(Ordering::SeqCst) {
+                mark_coordinator_stopped(&status_snapshot);
+                notifier.notify_state_changed();
+            }
+        });
+        Self { handle, finished }
+    }
+
+    fn join_within(self, timeout: Duration) {
+        if self.finished.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
+            diagnostics::log_warn("app", "Coordinator did not stop in time; exiting anyway");
+            return;
+        }
+        let _ = self.handle.join();
+    }
+}
+
+fn mark_coordinator_stopped(status_snapshot: &RwLock<UiStatusSnapshot>) {
+    status_snapshot.clear_poison();
+    let mut snapshot = status_snapshot
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
+    *snapshot = UiStatusSnapshot {
+        discord_state: DiscordConnectionState::Stopped,
+        status_note: Some("Background worker stopped. Quit and restart the app.".to_owned()),
+        ..UiStatusSnapshot::default()
+    };
+}
 
 const fn compute_tray_status(snapshot: &UiStatusSnapshot, presence_enabled: bool) -> TrayStatus {
+    if matches!(snapshot.discord_state, DiscordConnectionState::Stopped) {
+        return TrayStatus::Disconnected;
+    }
     if !presence_enabled || matches!(snapshot.discord_state, DiscordConnectionState::Disabled) {
         return TrayStatus::Disabled;
     }
@@ -107,7 +176,6 @@ fn main() -> Result<()> {
     let status_snapshot = Arc::new(RwLock::new(UiStatusSnapshot::default()));
 
     let (event_tx, event_rx) = channel::<AppEvent>();
-    let (shutdown_tx, shutdown_rx) = sync_channel::<()>(1);
 
     let flyout = ui::FlyoutWindow::new(
         initial_config.clone(),
@@ -117,24 +185,14 @@ fn main() -> Result<()> {
     )?;
     let flyout_hwnd_raw = flyout.hwnd_raw();
 
-    let worker_running = Arc::clone(&running);
-    let worker_snapshot = Arc::clone(&status_snapshot);
-    let worker_tx = event_tx.clone();
-    let worker_config = initial_config.clone();
-    let notifier = Win32UiNotifier::new(flyout_hwnd_raw);
-    let worker = thread::spawn(move || {
-        if let Err(error) = app::coordinator::run_rpc(
-            worker_running,
-            worker_snapshot,
-            notifier,
-            event_rx,
-            worker_tx,
-            shutdown_tx,
-            worker_config,
-        ) {
-            diagnostics::log_error("app", &format!("TIDAL RPC stopped: {error:#}"));
-        }
-    });
+    let coordinator = CoordinatorThread::spawn(
+        Arc::clone(&running),
+        Arc::clone(&status_snapshot),
+        Win32UiNotifier::new(flyout_hwnd_raw),
+        event_rx,
+        event_tx.clone(),
+        initial_config.clone(),
+    );
 
     let initial_light_theme = config::is_system_light_theme();
     let mut initial_tray_status = if initial_config.presence_enabled {
@@ -194,8 +252,7 @@ fn main() -> Result<()> {
     drop(event_tx);
     drop(flyout);
     drop(tray);
-    let _ = shutdown_rx.recv_timeout(SHUTDOWN_CLEAR_TIMEOUT);
-    let _ = worker.join();
+    coordinator.join_within(SHUTDOWN_TIMEOUT);
     drop(instance);
     Ok(())
 }
@@ -279,5 +336,48 @@ mod tests {
 
         snap.discord_state = DiscordConnectionState::Disconnected;
         assert_eq!(compute_tray_status(&snap, true), TrayStatus::Disconnected);
+    }
+
+    #[test]
+    fn stopped_coordinator_is_visible_even_after_a_poisoned_snapshot() {
+        let snapshot = Arc::new(RwLock::new(UiStatusSnapshot::default()));
+        let poisoning = Arc::clone(&snapshot);
+        let _ = thread::spawn(move || {
+            let _guard = poisoning.write();
+            panic!("poison the snapshot lock");
+        })
+        .join();
+        assert!(snapshot.is_poisoned());
+
+        mark_coordinator_stopped(&snapshot);
+
+        let snapshot = snapshot.read().expect("lock should be usable again");
+        assert_eq!(snapshot.discord_state, DiscordConnectionState::Stopped);
+        assert_eq!(
+            compute_tray_status(&snapshot, true),
+            TrayStatus::Disconnected
+        );
+        assert_eq!(
+            compute_tray_status(&snapshot, false),
+            TrayStatus::Disconnected
+        );
+    }
+
+    #[test]
+    fn join_gives_up_on_a_stuck_coordinator() {
+        let (finished_tx, finished) = channel();
+        let (release_tx, release_rx) = channel::<()>();
+        let coordinator = CoordinatorThread {
+            handle: thread::spawn(move || {
+                let _finished_tx = finished_tx;
+                let _ = release_rx.recv();
+            }),
+            finished,
+        };
+        coordinator.join_within(Duration::from_millis(20));
+        assert!(
+            release_tx.send(()).is_ok(),
+            "the thread must still be running"
+        );
     }
 }

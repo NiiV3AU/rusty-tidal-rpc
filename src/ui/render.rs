@@ -241,6 +241,7 @@ fn format_status_capsule_tooltip(
         DiscordConnectionState::IdleCleared => "Discord: Cleared (idle)",
         DiscordConnectionState::PausedCleared => "Discord: Cleared (paused)",
         DiscordConnectionState::Disabled => "Discord: Disabled",
+        DiscordConnectionState::Stopped => "Discord: Stopped",
         DiscordConnectionState::Disconnected => {
             if snapshot.state.is_some() {
                 "Discord: Disconnected (retrying)"
@@ -311,6 +312,9 @@ const fn discord_capsule_style<'a>(
         }
         DiscordConnectionState::Disabled => {
             (&resources.brush_text_muted, &resources.brush_text_dim)
+        }
+        DiscordConnectionState::Stopped => {
+            (&resources.brush_status_error, &resources.brush_text_muted)
         }
         DiscordConnectionState::Disconnected => {
             if snapshot.state.is_some() && presence_enabled {

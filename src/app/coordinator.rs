@@ -4,7 +4,7 @@ use std::{
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender},
+        mpsc::{Receiver, RecvTimeoutError, Sender},
     },
     thread,
     time::{Duration, Instant},
@@ -759,7 +759,7 @@ fn load_disk_cache(cache: &mut ArtworkCache, cache_path: Option<&Path>) {
 
 #[expect(
     clippy::needless_pass_by_value,
-    reason = "worker thread entrypoint takes ownership of SyncSender and Arc"
+    reason = "worker thread entrypoint takes ownership of its channels and shared state"
 )]
 pub(crate) fn run_rpc<N: UiNotifier>(
     running: Arc<AtomicBool>,
@@ -767,7 +767,6 @@ pub(crate) fn run_rpc<N: UiNotifier>(
     notifier: N,
     event_rx: Receiver<AppEvent>,
     event_tx: Sender<AppEvent>,
-    shutdown_tx: SyncSender<()>,
     initial_config: AppConfig,
 ) -> Result<()> {
     use anyhow::Context;
@@ -785,14 +784,12 @@ pub(crate) fn run_rpc<N: UiNotifier>(
     let Some(mut media) =
         connect_media_with_retry(&running, &event_rx, &event_tx, &media_dirty, &mut config)
     else {
-        let _ = shutdown_tx.try_send(());
         return Ok(());
     };
 
     let Some(artwork_worker) =
         spawn_artwork_with_retry(&running, &event_rx, &event_tx, &mut config)
     else {
-        let _ = shutdown_tx.try_send(());
         return Ok(());
     };
 
@@ -833,7 +830,6 @@ pub(crate) fn run_rpc<N: UiNotifier>(
 
     state.discord.clear();
     state.flush_artwork_cache(true);
-    let _ = shutdown_tx.try_send(());
     Ok(())
 }
 
