@@ -4,6 +4,8 @@ All notable changes to `rusty-tidal-rpc` are documented in this file.
 
 ## [3.0.0] - Unreleased
 
+First release of this project. Versions 1.x are by Stavros Avramidis, version 2.0.0 is the Rust rewrite by Kaiddd.
+
 ### Fork & Architecture
 - Renamed package, executable (`rusty-tidal-rpc.exe`), and Windows identifiers (`Local\rusty-tidal-rpc-single-instance`, `HKCU\Software\rusty-tidal-rpc`, `RustyTidalRpc`) with automatic fallback read from legacy `HKCU\Software\tidal-rpc-rust` and `HKCU\Software\tidal-discord-rpc`.
 - Reorganized codebase into layered modules (`platform` -> `config`/`model` -> `media`/`artwork`/`discord` -> `tray`/`ui` -> `app`/`main`).
