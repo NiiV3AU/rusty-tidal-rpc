@@ -36,6 +36,21 @@ jobs:
         run: cargo test --all-targets --all-features --locked
       - name: Build release executable
         run: cargo build --release --locked
+      - name: Collect license texts
+        shell: pwsh
+        run: |
+          $name = "cargo-about-0.9.3-x86_64-pc-windows-msvc"
+          $archive = "$env:RUNNER_TEMP/$name.tar.gz"
+          Invoke-WebRequest "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$name.tar.gz" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne "9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02") {
+            throw "Unexpected cargo-about checksum"
+          }
+          Push-Location $env:RUNNER_TEMP
+          tar -xzf "$name.tar.gz"
+          Pop-Location
+          & "$env:RUNNER_TEMP/$name/cargo-about.exe" generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES.txt
+          if ($LASTEXITCODE -ne 0) { throw "cargo-about failed" }
+          Copy-Item "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" RUST-STD-LICENSES.html
       - name: Prepare release files
         shell: pwsh
         run: |
@@ -53,4 +68,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $name = "rusty-tidal-rpc-windows-x64.exe"
-          gh release create "${{ github.ref_name }}" $name "$name.sha256" --generate-notes --title "${{ github.ref_name }}"
+          gh release create "${{ github.ref_name }}" $name "$name.sha256" LICENSE THIRD-PARTY-LICENSES.txt RUST-STD-LICENSES.html --generate-notes --title "${{ github.ref_name }}"

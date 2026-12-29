@@ -1,0 +1,23 @@
+Rusty TIDAL RPC: third-party licenses
+
+This file lists the Rust crates used to build rusty-tidal-rpc and the license
+texts they are distributed under. The license of rusty-tidal-rpc itself is in
+the LICENSE file.
+
+Summary
+{{#each overview}}
+  {{{name}}} ({{{id}}}): {{{count}}}
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}} ({{{id}}})
+
+Used by:
+{{#each used_by}}
+  - {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

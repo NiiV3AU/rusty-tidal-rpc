@@ -39,6 +39,8 @@ A lightweight, native Win32 & Direct2D Discord Rich Presence tray utility for th
 ### Pre-built Release
 Download `rusty-tidal-rpc-windows-x64.exe` (and `rusty-tidal-rpc-windows-x64.exe.sha256`) from the [Releases](https://github.com/NiiV3AU/rusty-tidal-rpc/releases) page. No installer or external runtime DLLs required.
 
+Each release also carries the license texts: `LICENSE`, `THIRD-PARTY-LICENSES.txt` (Rust crates), and `RUST-STD-LICENSES.html` (Rust standard library).
+
 Verify binary integrity and build provenance:
 ```powershell
 Get-FileHash .\rusty-tidal-rpc-windows-x64.exe -Algorithm SHA256
