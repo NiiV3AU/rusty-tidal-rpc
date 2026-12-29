@@ -13,11 +13,21 @@ jobs:
   release:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - name: Install current stable Rust
         run: |
           rustup update stable
           rustup default stable
+      - name: Check that tag, Cargo.toml and CHANGELOG agree
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+          if (-not (Select-String -Path CHANGELOG.md -Pattern "^## \[$([regex]::Escape($version))\] - \d{4}-\d{2}-\d{2}$" -Quiet)) {
+            throw "CHANGELOG.md has no dated entry for $version"
+          }
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Lint
@@ -34,7 +44,7 @@ jobs:
           $hash = (Get-FileHash $name -Algorithm SHA256).Hash.ToLower()
           "$hash  $name" | Set-Content "$name.sha256" -Encoding ascii
       - name: Generate build provenance attestation
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: rusty-tidal-rpc-windows-x64.exe
       - name: Publish GitHub release
