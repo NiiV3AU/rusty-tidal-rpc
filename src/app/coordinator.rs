@@ -581,7 +581,9 @@ impl<N: UiNotifier> CoordinatorState<N> {
         let presence_toggled_on = !self.config.presence_enabled && new_config.presence_enabled;
 
         self.config = new_config;
-        self.config_generation = self.config_generation.wrapping_add(1);
+        if artwork_settings_changed {
+            self.config_generation = self.config_generation.wrapping_add(1);
+        }
         self.sync_paused_timer();
 
         if !self.config.presence_enabled {
@@ -942,8 +944,10 @@ fn run_event_loop<N: UiNotifier>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::channel;
+
     use super::*;
-    use crate::config::ProviderRule;
+    use crate::{artwork::providers::ArtworkLookupOutcome, config::ProviderRule};
 
     fn sample_track(state: PlaybackState) -> Track {
         Track {
@@ -957,6 +961,126 @@ mod tests {
             artwork_url: None,
             listen_url: None,
         }
+    }
+
+    struct NoopNotifier;
+
+    impl UiNotifier for NoopNotifier {
+        fn notify_state_changed(&self) {}
+    }
+
+    struct Harness {
+        state: CoordinatorState<NoopNotifier>,
+        lookups: Receiver<ArtworkRequest>,
+    }
+
+    fn harness() -> Harness {
+        let (lookup_tx, lookups) = channel();
+        let artwork_worker = ArtworkWorker::spawn_with_lookup(
+            Arc::new(AtomicBool::new(true)),
+            move |_track, request, _is_cancelled, _cancel| {
+                let _ = lookup_tx.send(request.clone());
+                ArtworkLookupOutcome::default()
+            },
+            |_result| {},
+        )
+        .expect("artwork worker should spawn");
+        let state = CoordinatorState {
+            status_snapshot: Arc::new(RwLock::new(UiStatusSnapshot::default())),
+            notifier: NoopNotifier,
+            config: AppConfig::default(),
+            config_generation: 0,
+            media_dirty: Arc::new(AtomicBool::new(false)),
+            artwork_cache: ArtworkCache::new(),
+            artwork_cache_path: None,
+            last_cache_flush: Instant::now(),
+            artwork_worker,
+            discord: DiscordPresence::new(DEFAULT_DISCORD_APP_ID.to_owned()),
+            current_track: None,
+            current_provider: None,
+            inflight_artwork: None,
+            last_artwork_error: None,
+            holdover_since: None,
+            paused_since: None,
+            consecutive_media_errors: 0,
+        };
+        Harness { state, lookups }
+    }
+
+    impl Harness {
+        fn start_lookup(&mut self) -> ArtworkRequest {
+            let mut track = sample_track(PlaybackState::Playing);
+            self.state.resolve_artwork(&mut track, None);
+            self.state.current_track = Some(track);
+            self.next_lookup()
+        }
+
+        fn next_lookup(&self) -> ArtworkRequest {
+            self.lookups
+                .recv_timeout(Duration::from_secs(2))
+                .expect("a lookup should start")
+        }
+
+        fn update_config(&mut self, config: AppConfig) {
+            self.state
+                .apply_config_update(config, &mut false, &mut false);
+        }
+
+        fn deliver_cover(&mut self, request: &ArtworkRequest, url: &str) {
+            self.state.handle_artwork_resolved(
+                ArtworkResult {
+                    key: request.key.clone(),
+                    url: Some(url.to_owned()),
+                    track_url: None,
+                    provider: Some(ArtworkProvider::Tidal),
+                    generation: request.generation,
+                    error: None,
+                },
+                &mut false,
+            );
+        }
+
+        fn artwork_url(&self) -> Option<&str> {
+            self.state
+                .current_track
+                .as_ref()
+                .and_then(|track| track.artwork_url.as_deref())
+        }
+    }
+
+    #[test]
+    fn unrelated_config_change_keeps_inflight_artwork_result() {
+        let mut harness = harness();
+        let request = harness.start_lookup();
+
+        let mut config = harness.state.config.clone();
+        config.show_timestamps = !config.show_timestamps;
+        harness.update_config(config);
+        harness.deliver_cover(&request, "https://example.com/cover.jpg");
+
+        assert_eq!(harness.artwork_url(), Some("https://example.com/cover.jpg"));
+        assert_eq!(harness.state.inflight_artwork, None);
+    }
+
+    #[test]
+    fn country_change_discards_old_result_and_accepts_new_one() {
+        let mut harness = harness();
+        let stale = harness.start_lookup();
+
+        let config = AppConfig {
+            custom_country_code: Some("FR".to_owned()),
+            ..harness.state.config.clone()
+        };
+        harness.update_config(config);
+        let fresh = harness.next_lookup();
+
+        harness.deliver_cover(&stale, "https://example.com/stale.jpg");
+        assert_eq!(harness.artwork_url(), None);
+        assert!(harness.state.inflight_artwork.is_some());
+
+        harness.deliver_cover(&fresh, "https://example.com/fresh.jpg");
+        assert_eq!(harness.artwork_url(), Some("https://example.com/fresh.jpg"));
+        assert_eq!(harness.state.inflight_artwork, None);
     }
 
     #[test]
