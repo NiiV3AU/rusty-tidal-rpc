@@ -35,6 +35,7 @@ pub(crate) struct DiscordPresence {
     last_published_track_key: Option<TrackKey>,
     deferred_publish_deadline: Option<Instant>,
     last_connect_error_logged: Option<String>,
+    last_rejection_logged: Option<String>,
 }
 
 impl DiscordPresence {
@@ -51,6 +52,7 @@ impl DiscordPresence {
             last_published_track_key: None,
             deferred_publish_deadline: None,
             last_connect_error_logged: None,
+            last_rejection_logged: None,
         }
     }
 
@@ -177,6 +179,8 @@ impl DiscordPresence {
             return;
         }
 
+        self.log_rejection();
+
         self.last_snapshot = Some(snapshot);
         self.last_update = Some(now_instant);
         self.last_start_unix_ms = current_start_unix_ms;
@@ -194,6 +198,18 @@ impl DiscordPresence {
         self.reset_state();
         if had_active {
             diagnostics::log_info("discord", "Cleared Discord activity");
+        }
+    }
+
+    fn log_rejection(&mut self) {
+        if let Some(message) = self.client.take_rejection()
+            && self.last_rejection_logged.as_ref() != Some(&message)
+        {
+            diagnostics::log_warn(
+                "discord",
+                &format!("Discord rejected the activity: {message}"),
+            );
+            self.last_rejection_logged = Some(message);
         }
     }
 
@@ -216,6 +232,7 @@ impl DiscordPresence {
         self.reset_state();
         self.last_ipc_publish = None;
         self.last_connect_error_logged = None;
+        self.last_rejection_logged = None;
         self.client = DiscordIpcClient::new(&effective_app_id);
         self.active_app_id = effective_app_id;
     }
@@ -262,7 +279,7 @@ impl DiscordPresence {
                 true
             }
             Err(err) => {
-                let msg = err.to_string();
+                let msg = format!("{err:#}");
                 if self.last_connect_error_logged.as_deref() != Some(msg.as_str()) {
                     diagnostics::log_warn("discord", &format!("Discord IPC connect failed: {msg}"));
                     self.last_connect_error_logged = Some(msg);

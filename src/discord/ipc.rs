@@ -31,11 +31,15 @@ use windows::{
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
 const OP_CLOSE: u32 = 2;
+const OP_PING: u32 = 3;
+const OP_PONG: u32 = 4;
+const IPC_PIPE_PREFIX: &str = r"\\?\pipe\discord-ipc-";
 const IPC_PIPE_SLOTS: u32 = 10;
 const IPC_HEADER_BYTES: usize = 8;
 const MAX_IPC_FRAME_BYTES: usize = 256 * 1024;
 const MAX_DRAIN_FRAMES: usize = 16;
 const IPC_IO_TIMEOUT: Duration = Duration::from_millis(1_500);
+const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const PIPE_BUSY_WAIT_MS: u32 = 200;
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -260,129 +264,180 @@ impl Drop for HandleGuard {
 #[derive(Debug)]
 pub(crate) struct DiscordIpcClient {
     client_id: String,
+    pipe_prefix: String,
     pipe: Option<HandleGuard>,
+    last_activity_nonce: Option<String>,
+    rejection: Option<String>,
 }
 
 impl DiscordIpcClient {
     pub(crate) fn new(client_id: &str) -> Self {
+        Self::with_pipe_prefix(client_id, IPC_PIPE_PREFIX)
+    }
+
+    pub(crate) fn with_pipe_prefix(client_id: &str, pipe_prefix: &str) -> Self {
         Self {
             client_id: client_id.to_owned(),
+            pipe_prefix: pipe_prefix.to_owned(),
             pipe: None,
+            last_activity_nonce: None,
+            rejection: None,
         }
     }
 
+    /// Connects to the first pipe slot that completes the handshake.
     pub(crate) fn connect(&mut self) -> Result<()> {
         self.pipe = None;
+        self.last_activity_nonce = None;
+        self.rejection = None;
+        let deadline = Instant::now() + IPC_CONNECT_TIMEOUT;
+        let mut first_error = None;
         for slot in 0..IPC_PIPE_SLOTS {
-            let path = format!(r"\\?\pipe\discord-ipc-{slot}");
-            if let Ok(pipe) = open_overlapped_pipe(&path) {
-                self.pipe = Some(pipe);
-                match self.send_handshake() {
-                    Ok(()) => return Ok(()),
-                    Err(err) => {
-                        self.pipe = None;
-                        return Err(err);
-                    }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let Ok(pipe) = open_overlapped_pipe(&format!("{}{slot}", self.pipe_prefix)) else {
+                continue;
+            };
+            self.pipe = Some(pipe);
+            match self.send_handshake(remaining.min(IPC_IO_TIMEOUT)) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    self.pipe = None;
+                    first_error.get_or_insert_with(|| {
+                        err.context(format!("handshake failed on pipe slot {slot}"))
+                    });
                 }
             }
         }
-        anyhow::bail!("no responsive Discord IPC pipe found")
+        Err(first_error.unwrap_or_else(|| anyhow::anyhow!("no responsive Discord IPC pipe found")))
     }
 
-    #[cfg(test)]
-    fn connect_path(&mut self, pipe_path: &str) -> Result<()> {
-        self.pipe = None;
-        let pipe = open_overlapped_pipe(pipe_path)?;
-        self.pipe = Some(pipe);
-        if let Err(err) = self.send_handshake() {
-            self.pipe = None;
-            return Err(err);
-        }
-        Ok(())
+    pub(crate) fn set_activity(&mut self, activity: &Activity<'_>) -> Result<()> {
+        self.send_activity(&json!(activity))
     }
 
-    pub(crate) fn set_activity(&self, activity: &Activity<'_>) -> Result<()> {
+    pub(crate) fn clear_activity(&mut self) -> Result<()> {
+        self.send_activity(&Value::Null)
+    }
+
+    fn send_activity(&mut self, activity: &Value) -> Result<()> {
+        // Replies to the previous activity must be matched before its nonce is replaced.
+        self.poll()?;
+        let nonce = next_nonce();
         let payload = json!({
             "cmd": "SET_ACTIVITY",
             "args": {
                 "pid": std::process::id(),
                 "activity": activity,
             },
-            "nonce": next_nonce(),
+            "nonce": nonce,
         });
-        self.write_json_frame(OP_FRAME, &payload)?;
-        self.drain_incoming_frames()
+        self.last_activity_nonce = Some(nonce);
+        self.write_json_frame(OP_FRAME, &payload, IPC_IO_TIMEOUT)?;
+        self.poll()
     }
 
-    pub(crate) fn clear_activity(&self) -> Result<()> {
-        let payload = json!({
-            "cmd": "SET_ACTIVITY",
-            "args": {
-                "pid": std::process::id(),
-                "activity": Value::Null,
-            },
-            "nonce": next_nonce(),
-        });
-        self.write_json_frame(OP_FRAME, &payload)?;
-        self.drain_incoming_frames()
-    }
-
-    pub(crate) fn close(&mut self) {
-        if self.pipe.is_some() {
-            let _ = self.write_json_frame(OP_CLOSE, &json!({}));
-            self.pipe = None;
-        }
-    }
-
-    fn send_handshake(&self) -> Result<()> {
-        let payload = json!({
-            "v": 1,
-            "client_id": self.client_id,
-        });
-        self.write_json_frame(OP_HANDSHAKE, &payload)?;
-        let (opcode, response) = self.read_json_frame(IPC_IO_TIMEOUT)?;
-        validate_ipc_response(opcode, &response)
-    }
-
-    fn drain_incoming_frames(&self) -> Result<()> {
-        let handle = self
-            .pipe
-            .as_ref()
-            .map(|guard| guard.0)
-            .context("Discord IPC pipe is not connected")?;
-
+    /// Processes everything Discord has sent so far. An error means the connection is unusable.
+    pub(crate) fn poll(&mut self) -> Result<()> {
         for _ in 0..MAX_DRAIN_FRAMES {
-            let mut total_available = 0u32;
-            unsafe { PeekNamedPipe(handle, None, 0, None, Some(&raw mut total_available), None) }
-                .context("PeekNamedPipe failed")?;
-
-            if usize::try_from(total_available).unwrap_or(0) < IPC_HEADER_BYTES {
+            let mut available = 0u32;
+            unsafe {
+                PeekNamedPipe(
+                    self.pipe_handle()?,
+                    None,
+                    0,
+                    None,
+                    Some(&raw mut available),
+                    None,
+                )
+            }
+            .context("PeekNamedPipe failed")?;
+            if usize::try_from(available).unwrap_or(0) < IPC_HEADER_BYTES {
                 return Ok(());
             }
-
-            let (opcode, response) = self.read_json_frame(IPC_IO_TIMEOUT)?;
-            validate_ipc_response(opcode, &response)?;
+            if let Some(response) = self.receive_response(IPC_IO_TIMEOUT)? {
+                self.note_rejection(&response);
+            }
         }
         Ok(())
     }
 
-    fn write_json_frame(&self, opcode: u32, payload: &Value) -> Result<()> {
-        let handle = self
-            .pipe
-            .as_ref()
-            .map(|guard| guard.0)
-            .context("Discord IPC pipe is not connected")?;
-        let json_bytes = serde_json::to_vec(payload).context("failed to serialize IPC frame")?;
-        let frame = pack_frame(opcode, &json_bytes)?;
-        write_all_overlapped(handle, &frame, IPC_IO_TIMEOUT)
+    /// Returns why Discord rejected the most recent activity, once per rejection.
+    pub(crate) const fn take_rejection(&mut self) -> Option<String> {
+        self.rejection.take()
     }
 
-    fn read_json_frame(&self, timeout: Duration) -> Result<(u32, Value)> {
-        let handle = self
-            .pipe
+    fn note_rejection(&mut self, response: &Value) {
+        let nonce = response.get("nonce").and_then(Value::as_str);
+        if nonce.is_some() && nonce == self.last_activity_nonce.as_deref() {
+            self.rejection = error_message(response).map(str::to_owned);
+        }
+    }
+
+    pub(crate) fn close(&mut self) {
+        if self.pipe.is_some() {
+            let _ = self.write_json_frame(OP_CLOSE, &json!({}), IPC_IO_TIMEOUT);
+            self.pipe = None;
+        }
+    }
+
+    fn pipe_handle(&self) -> Result<HANDLE> {
+        self.pipe
             .as_ref()
             .map(|guard| guard.0)
-            .context("Discord IPC pipe is not connected")?;
+            .context("Discord IPC pipe is not connected")
+    }
+
+    fn send_handshake(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let payload = json!({
+            "v": 1,
+            "client_id": self.client_id,
+        });
+        self.write_json_frame(OP_HANDSHAKE, &payload, timeout)?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Some(response) = self.receive_response(remaining)? {
+                if let Some(message) = error_message(&response) {
+                    anyhow::bail!("Discord IPC error: {message}");
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    /// Reads one frame and answers pings, for which it returns `None`.
+    fn receive_response(&self, timeout: Duration) -> Result<Option<Value>> {
+        let (opcode, body) = self.read_frame(timeout)?;
+        if opcode == OP_PING {
+            self.write_frame(OP_PONG, &body, IPC_IO_TIMEOUT)?;
+            return Ok(None);
+        }
+        let response: Value =
+            serde_json::from_slice(&body).context("failed to parse Discord IPC JSON frame")?;
+        if opcode == OP_CLOSE {
+            let message = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("connection closed by Discord");
+            anyhow::bail!("Discord IPC closed: {message}");
+        }
+        Ok(Some(response))
+    }
+
+    fn write_json_frame(&self, opcode: u32, payload: &Value, timeout: Duration) -> Result<()> {
+        let json_bytes = serde_json::to_vec(payload).context("failed to serialize IPC frame")?;
+        self.write_frame(opcode, &json_bytes, timeout)
+    }
+
+    fn write_frame(&self, opcode: u32, body: &[u8], timeout: Duration) -> Result<()> {
+        write_all_overlapped(self.pipe_handle()?, &pack_frame(opcode, body)?, timeout)
+    }
+
+    fn read_frame(&self, timeout: Duration) -> Result<(u32, Vec<u8>)> {
+        let handle = self.pipe_handle()?;
         let deadline = Instant::now() + timeout;
 
         let mut header = [0u8; IPC_HEADER_BYTES];
@@ -396,10 +451,7 @@ impl DiscordIpcClient {
         if !body.is_empty() {
             read_exact_overlapped(handle, &mut body, deadline)?;
         }
-
-        let value: Value =
-            serde_json::from_slice(&body).context("failed to parse Discord IPC JSON frame")?;
-        Ok((opcode, value))
+        Ok((opcode, body))
     }
 }
 
@@ -424,23 +476,14 @@ const fn unpack_header(header: [u8; IPC_HEADER_BYTES]) -> (u32, usize) {
     (opcode, length)
 }
 
-fn validate_ipc_response(opcode: u32, payload: &Value) -> Result<()> {
-    if opcode == OP_CLOSE {
-        let message = payload
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("connection closed by Discord");
-        anyhow::bail!("Discord IPC closed: {message}");
-    }
-    if payload.get("evt").and_then(Value::as_str) == Some("ERROR") {
-        let message = payload
+fn error_message(response: &Value) -> Option<&str> {
+    (response.get("evt").and_then(Value::as_str) == Some("ERROR")).then(|| {
+        response
             .get("data")
-            .and_then(|d| d.get("message"))
+            .and_then(|data| data.get("message"))
             .and_then(Value::as_str)
-            .unwrap_or("unknown IPC error");
-        anyhow::bail!("Discord IPC error: {message}");
-    }
-    Ok(())
+            .unwrap_or("unknown IPC error")
+    })
 }
 
 fn open_overlapped_pipe(path: &str) -> Result<HandleGuard> {
@@ -618,18 +661,110 @@ fn read_exact_overlapped(handle: HANDLE, buf: &mut [u8], deadline: Instant) -> R
 }
 
 #[cfg(test)]
-mod tests {
-    use std::thread;
-
+pub(crate) mod test_server {
     use windows::Win32::{
         Foundation::ERROR_PIPE_CONNECTED,
-        Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX},
+        Storage::FileSystem::PIPE_ACCESS_DUPLEX,
         System::Pipes::{
             ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
         },
     };
 
     use super::*;
+
+    pub(crate) fn unique_pipe_prefix() -> String {
+        format!(
+            r"\\.\pipe\rusty-tidal-rpc-test-{}-{}-",
+            std::process::id(),
+            NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// A blocking stand-in for Discord's side of one pipe slot.
+    pub(crate) struct PipeServer(HandleGuard);
+
+    impl PipeServer {
+        pub(crate) fn listen(prefix: &str, slot: u32) -> Self {
+            let path = HSTRING::from(format!("{prefix}{slot}"));
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(path.as_ptr()),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    4096,
+                    4096,
+                    1_000,
+                    None,
+                )
+            };
+            assert!(!handle.is_invalid(), "CreateNamedPipeW should succeed");
+            Self(HandleGuard(handle))
+        }
+
+        pub(crate) fn accept(&self) {
+            if let Err(err) = unsafe { ConnectNamedPipe(self.0.0, None) } {
+                assert_eq!(err.code(), ERROR_PIPE_CONNECTED.to_hresult());
+            }
+        }
+
+        pub(crate) fn accept_handshake(&self) -> Value {
+            self.accept();
+            let (opcode, handshake) = self.read();
+            assert_eq!(opcode, OP_HANDSHAKE);
+            self.write(
+                OP_FRAME,
+                &json!({ "cmd": "DISPATCH", "evt": "READY", "data": {} }),
+            );
+            handshake
+        }
+
+        pub(crate) fn read(&self) -> (u32, Value) {
+            let mut header = [0u8; IPC_HEADER_BYTES];
+            self.read_exact(&mut header);
+            let (opcode, len) = unpack_header(header);
+            let mut body = vec![0u8; len];
+            self.read_exact(&mut body);
+            (opcode, serde_json::from_slice(&body).expect("client JSON"))
+        }
+
+        fn read_exact(&self, buf: &mut [u8]) {
+            let mut offset = 0;
+            while offset < buf.len() {
+                let mut read = 0u32;
+                unsafe {
+                    ReadFile(
+                        self.0.0,
+                        Some(&mut buf[offset..]),
+                        Some(&raw mut read),
+                        None,
+                    )
+                }
+                .expect("server read");
+                offset += read as usize;
+            }
+        }
+
+        pub(crate) fn write(&self, opcode: u32, payload: &Value) {
+            let body = serde_json::to_vec(payload).expect("server JSON");
+            let frame = pack_frame(opcode, &body).expect("server frame");
+            let mut written = 0u32;
+            unsafe { WriteFile(self.0.0, Some(&frame), Some(&raw mut written), None) }
+                .expect("server write");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::{
+        test_server::{PipeServer, unique_pipe_prefix},
+        *,
+    };
+
+    const CLIENT_ID: &str = "123456789012345678";
 
     #[test]
     fn pack_and_unpack_roundtrip() {
@@ -690,17 +825,12 @@ mod tests {
     }
 
     #[test]
-    fn validate_ipc_response_detects_close_and_error_events() {
-        assert!(validate_ipc_response(OP_FRAME, &json!({ "evt": "READY" })).is_ok());
-        assert!(
-            validate_ipc_response(
-                OP_FRAME,
-                &json!({ "evt": "ERROR", "data": { "message": "bad client" } })
-            )
-            .is_err()
-        );
-        assert!(
-            validate_ipc_response(OP_CLOSE, &json!({ "message": "Invalid Client ID" })).is_err()
+    fn error_message_only_reports_error_events() {
+        assert_eq!(error_message(&json!({ "evt": "READY" })), None);
+        assert_eq!(error_message(&json!({ "evt": null })), None);
+        assert_eq!(
+            error_message(&json!({ "evt": "ERROR", "data": { "message": "bad client" } })),
+            Some("bad client")
         );
     }
 
@@ -713,125 +843,142 @@ mod tests {
     }
 
     #[test]
-    fn overlapped_named_pipe_roundtrip_connects_publishes_and_clears() {
-        let pipe_name = format!(
-            r"\\.\pipe\rusty-tidal-rpc-ipc-test-{}-{}",
-            std::process::id(),
-            NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let wide = HSTRING::from(pipe_name.as_str());
-        let server_raw = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1,
-                4096,
-                4096,
-                1_000,
-                None,
-            )
-        };
-        assert!(!server_raw.is_invalid(), "CreateNamedPipeW should succeed");
-        let server = HandleGuard(server_raw);
+    fn client_connects_publishes_clears_and_closes() {
+        let prefix = unique_pipe_prefix();
+        let server = PipeServer::listen(&prefix, 0);
+        let server = thread::spawn(move || {
+            assert_eq!(server.accept_handshake()["client_id"], CLIENT_ID);
 
-        let server_thread = thread::spawn(move || {
-            let server = server;
-            if let Err(err) = unsafe { ConnectNamedPipe(server.0, None) } {
-                assert_eq!(err.code(), ERROR_PIPE_CONNECTED.to_hresult());
-            }
-            let read_frame = |pipe: HANDLE| -> (u32, Value) {
-                let mut hdr = [0u8; 8];
-                let mut read = 0u32;
-                let mut off = 0usize;
-                while off < 8 {
-                    unsafe { ReadFile(pipe, Some(&mut hdr[off..]), Some(&raw mut read), None) }
-                        .expect("server read header");
-                    off += read as usize;
-                }
-                let (op, len) = unpack_header(hdr);
-                let mut body = vec![0u8; len];
-                let mut body_off = 0usize;
-                while body_off < len {
-                    unsafe {
-                        ReadFile(pipe, Some(&mut body[body_off..]), Some(&raw mut read), None)
-                    }
-                    .expect("server read body");
-                    body_off += read as usize;
-                }
-                let val: Value = serde_json::from_slice(&body).expect("server json");
-                (op, val)
-            };
+            let (opcode, publish) = server.read();
+            assert_eq!(opcode, OP_FRAME);
+            assert_eq!(publish["cmd"], "SET_ACTIVITY");
+            assert_eq!(publish["args"]["activity"]["details"], "Test Song");
 
-            let (op0, hs) = read_frame(server.0);
-            assert_eq!(op0, OP_HANDSHAKE);
-            assert_eq!(hs["client_id"], "123456789012345678");
-            let ready = pack_frame(OP_FRAME, br#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#)
-                .expect("pack ready");
-            let mut written = 0u32;
-            unsafe { WriteFile(server.0, Some(&ready), Some(&raw mut written), None) }
-                .expect("write ready");
-            let _ = unsafe { FlushFileBuffers(server.0) };
+            let (opcode, clear) = server.read();
+            assert_eq!(opcode, OP_FRAME);
+            assert!(clear["args"]["activity"].is_null());
 
-            let (op1, act) = read_frame(server.0);
-            assert_eq!(op1, OP_FRAME);
-            assert_eq!(act["cmd"], "SET_ACTIVITY");
-            assert_eq!(act["args"]["activity"]["details"], "Test Song");
-
-            let (op2, clr) = read_frame(server.0);
-            assert_eq!(op2, OP_FRAME);
-            assert!(clr["args"]["activity"].is_null());
-
-            let (op3, _) = read_frame(server.0);
-            assert_eq!(op3, OP_CLOSE);
+            assert_eq!(server.read().0, OP_CLOSE);
         });
 
-        let mut client = DiscordIpcClient::new("123456789012345678");
+        let mut client = DiscordIpcClient::with_pipe_prefix(CLIENT_ID, &prefix);
+        client.connect().expect("connect");
         client
-            .connect_path(&pipe_name)
-            .expect("client connect should succeed");
-        let activity = Activity::new().details("Test Song");
-        client
-            .set_activity(&activity)
-            .expect("set_activity should succeed");
-        client
-            .clear_activity()
-            .expect("clear_activity should succeed");
+            .set_activity(&Activity::new().details("Test Song"))
+            .expect("set_activity");
+        client.clear_activity().expect("clear_activity");
         client.close();
 
-        server_thread.join().expect("server thread finished");
+        server.join().expect("server thread finished");
+    }
+
+    #[test]
+    fn connect_skips_slots_with_failing_handshake() {
+        let prefix = unique_pipe_prefix();
+        let rejecting = PipeServer::listen(&prefix, 0);
+        let working = PipeServer::listen(&prefix, 1);
+        let rejecting = thread::spawn(move || {
+            rejecting.accept();
+            let _ = rejecting.read();
+            rejecting.write(OP_CLOSE, &json!({ "message": "Invalid Client ID" }));
+            rejecting
+        });
+        let working = thread::spawn(move || {
+            working.accept_handshake();
+            working
+        });
+
+        let mut client = DiscordIpcClient::with_pipe_prefix(CLIENT_ID, &prefix);
+        client.connect().expect("slot 1 should be used");
+
+        rejecting.join().expect("rejecting server");
+        working.join().expect("working server");
+    }
+
+    #[test]
+    fn connect_reports_the_first_handshake_error() {
+        let prefix = unique_pipe_prefix();
+        let server = PipeServer::listen(&prefix, 3);
+        let server = thread::spawn(move || {
+            server.accept();
+            let _ = server.read();
+            server.write(OP_CLOSE, &json!({ "message": "Invalid Client ID" }));
+            server
+        });
+
+        let mut client = DiscordIpcClient::with_pipe_prefix(CLIENT_ID, &prefix);
+        let error = format!("{:#}", client.connect().expect_err("handshake must fail"));
+        assert!(error.contains("slot 3"), "{error}");
+        assert!(error.contains("Invalid Client ID"), "{error}");
+        server.join().expect("server thread");
+    }
+
+    #[test]
+    fn pings_are_answered_during_and_after_the_handshake() {
+        let prefix = unique_pipe_prefix();
+        let server = PipeServer::listen(&prefix, 0);
+        let server = thread::spawn(move || {
+            server.accept();
+            let _ = server.read();
+            server.write(OP_PING, &json!({ "seq": 1 }));
+            assert_eq!(server.read(), (OP_PONG, json!({ "seq": 1 })));
+            server.write(OP_FRAME, &json!({ "evt": "READY" }));
+            server.write(OP_PING, &json!({ "seq": 2 }));
+            server
+        });
+
+        let mut client = DiscordIpcClient::with_pipe_prefix(CLIENT_ID, &prefix);
+        client.connect().expect("connect");
+        let server = server.join().expect("server thread");
+        client.poll().expect("poll");
+        assert_eq!(server.read(), (OP_PONG, json!({ "seq": 2 })));
+    }
+
+    #[test]
+    fn rejected_activity_keeps_the_connection_and_is_reported_once() {
+        let prefix = unique_pipe_prefix();
+        let server = PipeServer::listen(&prefix, 0);
+        let server = thread::spawn(move || {
+            server.accept_handshake();
+            server
+        });
+        let mut client = DiscordIpcClient::with_pipe_prefix(CLIENT_ID, &prefix);
+        client.connect().expect("connect");
+        let server = server.join().expect("server thread");
+        let reject = |nonce: &Value, message: &str| {
+            server.write(
+                OP_FRAME,
+                &json!({ "evt": "ERROR", "nonce": nonce, "data": { "message": message } }),
+            );
+        };
+
+        client
+            .set_activity(&Activity::new().details("Bad"))
+            .expect("set_activity");
+        let nonce = server.read().1["nonce"].clone();
+        reject(&json!("someone-else"), "unrelated");
+        reject(&nonce, "child \"activity\" fails");
+        client
+            .set_activity(&Activity::new().details("Next"))
+            .expect("a rejection must not break the connection");
+
+        assert_eq!(
+            client.take_rejection().as_deref(),
+            Some("child \"activity\" fails")
+        );
+        assert_eq!(client.take_rejection(), None);
+        assert_eq!(server.read().1["args"]["activity"]["details"], "Next");
     }
 
     #[test]
     fn overlapped_read_times_out_cleanly_when_server_is_silent() {
-        let pipe_name = format!(
-            r"\\.\pipe\rusty-tidal-rpc-timeout-test-{}-{}",
-            std::process::id(),
-            NONCE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let wide = HSTRING::from(pipe_name.as_str());
-        let server_raw = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
-                1,
-                4096,
-                4096,
-                1_000,
-                None,
-            )
-        };
-        assert!(!server_raw.is_invalid(), "CreateNamedPipeW should succeed");
-        let _server = HandleGuard(server_raw);
+        let prefix = unique_pipe_prefix();
+        let _server = PipeServer::listen(&prefix, 0);
+        let mut client = DiscordIpcClient::with_pipe_prefix(CLIENT_ID, &prefix);
+        client.pipe = Some(open_overlapped_pipe(&format!("{prefix}0")).expect("open pipe"));
 
-        let pipe = open_overlapped_pipe(&pipe_name).expect("open pipe");
-        let client = DiscordIpcClient {
-            client_id: "123456789012345678".to_owned(),
-            pipe: Some(pipe),
-        };
         let err = client
-            .read_json_frame(Duration::from_millis(60))
+            .read_frame(Duration::from_millis(60))
             .expect_err("silent pipe should time out cleanly");
         assert!(err.to_string().contains("timed out"));
     }
