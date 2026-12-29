@@ -7,14 +7,19 @@ All notable changes to `rusty-tidal-rpc` are documented in this file.
 ### Fork & Architecture
 - Renamed package, executable (`rusty-tidal-rpc.exe`), and Windows identifiers (`Local\rusty-tidal-rpc-single-instance`, `HKCU\Software\rusty-tidal-rpc`, `RustyTidalRpc`) with automatic fallback read from legacy `HKCU\Software\tidal-rpc-rust` and `HKCU\Software\tidal-discord-rpc`.
 - Reorganized codebase into an acyclic 5-layer module architecture (`model`/`config` -> `platform` -> `media`/`artwork`/`discord` -> `tray`/`ui` -> `app`/`main`).
-- Reduced dependency footprint to 5 direct runtime crates (`anyhow`, `lru`, `serde`, `serde_json`, `windows`) with MSRV `1.88`, strict Clippy lints (`#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`), `deny.toml`, and `.gitattributes`.
+- Reduced dependency footprint to 7 direct runtime crates (`anyhow`, `lru`, `serde`, `serde_json`, `windows`, `windows-future`, `windows-numerics`) with MSRV `1.88`, strict Clippy lints (`#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]`), `deny.toml`, and `.gitattributes`.
 
 ### Reliability & 24/7 Operation
 - Replaced `discord-rich-presence` with native Windows `FILE_FLAG_OVERLAPPED` named-pipe IPC (`src/discord/ipc.rs`) with 1.5s I/O timeouts, `CancelIoEx` cancellation, and non-blocking reply draining.
-- Replaced `reqwest` (and its Tokio/Rustls transitive dependency tree) with native cancellable WinHTTP HTTPS requests (`WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`, 1 MiB response cap).
+- Replaced `reqwest` (and its Tokio/Rustls transitive dependency tree) with native cancellable, asynchronous WinHTTP HTTPS requests (`WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP`, 1 MiB response cap).
 - Replaced `tray-icon` with native `Shell_NotifyIconW` tray hosting supporting `TaskbarCreated` Explorer-restart recovery, cursor-position fallback positioning, dynamic status indicator badges, and a native right-click context menu.
 - Event-driven WinRT SMTC playback tracking with transition grace period (`1.8s`), SMTC reconnect on consecutive errors, and `WM_POWERBROADCAST` / `WM_WTSSESSION_CHANGE` recovery.
 - Fixed shutdown synchronization by joining worker threads cleanly before releasing the single-instance mutex.
+- Cover lookups survive unrelated setting changes, remember misses for 6 hours, and retry failed lookups with growing delays.
+- Discord connection tries all pipe slots, notices Discord restarts during a pause, backs off reconnects (2s to 15s), answers pings, and logs rejected activities instead of reconnecting.
+- `WM_CLOSE` (for example `taskkill` without `/F`) quits cleanly, and shutdown takes at most 4 seconds.
+- The tray icon is retried when the taskbar is not ready at startup, and a stopped background worker is shown in the tray and flyout.
+- Direct2D resources are released while the flyout is hidden.
 - Added in-memory diagnostic ringbuffer, panic hook, and opt-in rotating diagnostic file logging (`%LOCALAPPDATA%\rusty-tidal-rpc\diagnostics.log`).
 
 ### Rich Presence & Flyout UI

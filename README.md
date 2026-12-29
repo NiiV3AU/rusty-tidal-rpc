@@ -6,9 +6,9 @@ A lightweight, native Win32 & Direct2D Discord Rich Presence tray utility for th
 
 ## Key Highlights
 
-- **0% Idle CPU (Event-Driven SMTC)**: Driven by Windows Runtime System Media Transport Controls (`SessionsChanged`, `PlaybackInfoChanged`, `MediaPropertiesChanged`, `TimelinePropertiesChanged`), `WM_POWERBROADCAST` suspend/resume events, and `WM_WTSSESSION_CHANGE` unlock events.
-- **Pure Native Windows Stack (5 Direct Dependencies)**:
-  - **WinHTTP (`Win32_Networking_WinHttp`)**: Native TLS/HTTPS artwork resolution using Windows' OS certificate store and immediate request cancellation on rapid skips or shutdown.
+- **Near-Zero Idle CPU (Event-Driven SMTC)**: Driven by Windows Runtime System Media Transport Controls (`SessionsChanged`, `PlaybackInfoChanged`, `MediaPropertiesChanged`, `TimelinePropertiesChanged`), `WM_POWERBROADCAST` suspend/resume events, and `WM_WTSSESSION_CHANGE` unlock events. Timers only run while a track is active: a 15s resync, and reconnect attempts every 2 to 15s while Discord is not reachable.
+- **Pure Native Windows Stack (7 Direct Dependencies)**:
+  - **WinHTTP (`Win32_Networking_WinHttp`)**: Native TLS/HTTPS artwork resolution using Windows' OS certificate store and asynchronous requests that are cancelled immediately on rapid skips or shutdown.
   - **Overlapped Discord Named-Pipe IPC (`src/discord/ipc.rs`)**: Non-hanging Win32 `FILE_FLAG_OVERLAPPED` named-pipe transport (`\\?\pipe\discord-ipc-*`) with 1.5s I/O timeouts and `CancelIoEx` protection.
   - **Native Win32 System Tray (`Shell_NotifyIconW`)**: Dynamic status indicator badges (Playing / Paused / Disconnected / Disabled / Idle), `TaskbarCreated` Explorer-restart recovery, taskbar light/dark theme adaptation, and a native right-click context menu.
   - **Direct2D + DirectWrite Flyout UI**: Hardware-accelerated settings flyout supporting keyboard navigation (`Tab`, `Shift+Tab`, `Enter`, `Space`, `Esc`) and DPI-aware multi-monitor clamping.
@@ -25,7 +25,7 @@ A lightweight, native Win32 & Direct2D Discord Rich Presence tray utility for th
 - **Persistent Settings & Safe Single-Instance Guard**:
   - Stored cleanly under `HKCU\Software\rusty-tidal-rpc` (with automatic fallback read from legacy `HKCU\Software\tidal-rpc-rust` and `HKCU\Software\tidal-discord-rpc`).
   - Per-user autostart via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (`RustyTidalRpc`).
-  - Single-instance lock via `Local\rusty-tidal-rpc-single-instance` released only after Discord presence and cache flush complete.
+  - Single-instance lock via `Local\rusty-tidal-rpc-single-instance` released only after Discord presence and cache flush complete, or after 4 seconds at most.
 
 ---
 
@@ -68,7 +68,7 @@ Left-click the tray icon to open the settings flyout, or right-click for quick a
 ## Configuration
 
 ### Custom Discord Application ID (Optional)
-Out of the box, `rusty-tidal-rpc` works zero-config using the built-in TIDAL Discord Application ID (`584458858731405315`).
+Out of the box, `rusty-tidal-rpc` works zero-config using the built-in TIDAL Discord Application ID (`584458858731405315`). This ID comes from the original upstream project and is not controlled by this fork, so its name or images may change or stop working. Set your own ID if you depend on it.
 For custom branding/assets in Discord Developer Portal (`tidal`, `play`, `pause`), you can either:
 1. Enter your numeric Discord Application ID directly in the **Discord App ID** input field inside the flyout (`17–20` digits; leave blank to revert to the built-in ID), or
 2. Override it for a launch via environment variable when no flyout override is saved:
@@ -93,7 +93,13 @@ Layered acyclic module graph (`src/`):
 
 ## Privacy
 
-Track metadata (title, artist, album) is sent only to public catalog endpoints (TIDAL, Deezer, Apple Music) to resolve public HTTPS cover art URLs and direct track links for Discord Rich Presence. All session state, timeline progress, and settings remain strictly local.
+- **Music catalogs**: To find cover art and track links, title, artist, and album are sent to the enabled providers (TIDAL, Deezer, Apple Music). TIDAL and Apple Music also receive a two-letter country code, taken from your Windows region or your setting.
+- **Discord**: The local Discord client receives title, artist, album, playback state, cover art and track links, and, unless timestamps are turned off, the start and end time of the track. While paused, the paused position is included in the status text. Discord shows this to other users according to your Discord privacy settings.
+- **Local only**: Settings, the artwork cache, and diagnostic logs stay on your PC. There is no telemetry.
+
+### Third-Party Access
+
+The TIDAL catalog search uses an unofficial web client token that has been public in the upstream project since 2020. It was not issued for this project, and TIDAL can revoke it at any time. Covers then come from Deezer or Apple Music, and links open a TIDAL search instead of the track. You can turn off the TIDAL provider in the settings flyout.
 
 ---
 
