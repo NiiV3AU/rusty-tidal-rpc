@@ -111,7 +111,20 @@ fn autostart_matches_exe(stored_raw: &str, current_exe: &Path) -> bool {
         .eq_ignore_ascii_case(&current_exe.to_string_lossy())
 }
 
-fn is_autostart_enabled_in(subkey: PCWSTR, value_name: PCWSTR, current_exe: &Path) -> bool {
+/// Points an existing autostart entry at the running executable, which keeps autostart working
+/// after an update changed the file name or folder. Returns whether the entry was changed.
+fn repoint_autostart_in(subkey: PCWSTR, value_name: PCWSTR, current_exe: &Path) -> Result<bool> {
+    let Some(stored) = read_reg_sz_in(subkey, value_name) else {
+        return Ok(false);
+    };
+    if autostart_matches_exe(&stored, current_exe) {
+        return Ok(false);
+    }
+    set_autostart_in(subkey, value_name, current_exe, true)?;
+    Ok(true)
+}
+
+fn read_reg_sz_in(subkey: PCWSTR, value_name: PCWSTR) -> Option<String> {
     let mut raw_hkey = HKEY::default();
     let status = unsafe {
         RegOpenKeyExW(
@@ -123,11 +136,14 @@ fn is_autostart_enabled_in(subkey: PCWSTR, value_name: PCWSTR, current_exe: &Pat
         )
     };
     if status != ERROR_SUCCESS {
-        return false;
+        return None;
     }
     let hkey = RegKey(raw_hkey);
-
     read_reg_sz(hkey.0, value_name)
+}
+
+fn is_autostart_enabled_in(subkey: PCWSTR, value_name: PCWSTR, current_exe: &Path) -> bool {
+    read_reg_sz_in(subkey, value_name)
         .is_some_and(|stored| autostart_matches_exe(&stored, current_exe))
 }
 
@@ -330,9 +346,9 @@ fn try_load_config_in(
     if status == ERROR_SUCCESS {
         let hkey = RegKey(raw_hkey);
         if let Some(json_str) = read_reg_sz(hkey.0, json_val_name)
-            && let Ok(cfg) = serde_json::from_str::<AppConfig>(&json_str)
+            && let Some(config) = AppConfig::from_json(&json_str)
         {
-            return Some(cfg.sanitized());
+            return Some(config);
         }
     }
 
@@ -426,6 +442,15 @@ pub(crate) fn is_system_light_theme() -> bool {
     Win32RegistryStore.is_system_light_theme()
 }
 
+/// Whether this app has stored settings under its own registry key before.
+pub(crate) fn has_saved_config() -> bool {
+    try_load_config_in(REG_APP_KEY, CONFIG_JSON_VAL, PRESENCE_ENABLED_VAL).is_some()
+}
+
+pub(crate) fn repoint_autostart() -> Result<bool> {
+    repoint_autostart_in(RUN_KEY, REG_AUTOSTART_VAL, &std::env::current_exe()?)
+}
+
 pub(crate) fn is_autostart_enabled() -> bool {
     Win32RegistryStore.is_autostart_enabled()
 }
@@ -445,6 +470,8 @@ pub(crate) fn save_config(config: &AppConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+
+    use windows::Win32::System::Registry::RegDeleteKeyW;
 
     use super::*;
     use crate::config::types::{ArtworkProvider, PauseBehavior, ProviderRule, StatusDisplayMode};
@@ -489,9 +516,9 @@ mod tests {
             drop(state);
 
             if let Some(json) = json
-                && let Ok(cfg) = serde_json::from_str::<AppConfig>(&json)
+                && let Some(config) = AppConfig::from_json(&json)
             {
-                return cfg.sanitized();
+                return config;
             }
             if let Some(presence_enabled) = legacy {
                 return AppConfig {
@@ -557,6 +584,34 @@ mod tests {
             exe
         ));
         assert!(!autostart_matches_exe("", exe));
+    }
+
+    #[test]
+    fn autostart_entry_follows_the_running_executable() {
+        const TEST_KEY: PCWSTR = w!(r"Software\rusty-tidal-rpc-test-autostart");
+        let old_exe = Path::new(r"C:\Downloads\rusty-tidal-rpc-old.exe");
+        let new_exe = Path::new(r"C:\Tools\rusty-tidal-rpc.exe");
+
+        assert!(!repoint_autostart_in(TEST_KEY, REG_AUTOSTART_VAL, new_exe).expect("no entry"));
+        assert!(!is_autostart_enabled_in(
+            TEST_KEY,
+            REG_AUTOSTART_VAL,
+            new_exe
+        ));
+
+        set_autostart_in(TEST_KEY, REG_AUTOSTART_VAL, old_exe, true).expect("enable");
+        assert!(repoint_autostart_in(TEST_KEY, REG_AUTOSTART_VAL, new_exe).expect("repoint"));
+        assert!(is_autostart_enabled_in(
+            TEST_KEY,
+            REG_AUTOSTART_VAL,
+            new_exe
+        ));
+        assert!(!repoint_autostart_in(TEST_KEY, REG_AUTOSTART_VAL, new_exe).expect("unchanged"));
+
+        assert_eq!(
+            unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, TEST_KEY) },
+            ERROR_SUCCESS
+        );
     }
 
     #[test]

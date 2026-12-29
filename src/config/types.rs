@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::config::{Secret, secret};
 
@@ -69,15 +70,15 @@ impl PauseBehavior {
 
     pub(crate) fn label(self) -> String {
         match self {
-            Self::ShowPausedTimestamp => "Keep Paused".to_owned(),
+            Self::ShowPausedTimestamp => "Keep Showing".to_owned(),
             Self::ClearAfterDelay(secs) => {
                 if secs.is_multiple_of(60) {
-                    format!("Clear ({}m)", secs / 60)
+                    format!("Hide After {} min", secs / 60)
                 } else {
-                    format!("Clear ({secs}s)")
+                    format!("Hide After {secs} s")
                 }
             }
-            Self::ClearOnPause => "Clear Now".to_owned(),
+            Self::ClearOnPause => "Hide at Once".to_owned(),
         }
     }
 
@@ -116,7 +117,7 @@ impl StatusDisplayMode {
         match self {
             Self::TrackTitle => "Song Title",
             Self::ArtistName => "Artist Name",
-            Self::AppName => "App Name (TIDAL)",
+            Self::AppName => "TIDAL",
         }
     }
 }
@@ -252,6 +253,25 @@ pub(crate) fn is_valid_tidal_client_id(id: &str) -> bool {
 }
 
 impl AppConfig {
+    /// Reads stored settings. Values this version does not know, for example from a newer one,
+    /// fall back to their defaults without affecting the other settings.
+    pub(crate) fn from_json(json: &str) -> Option<Self> {
+        if let Ok(config) = serde_json::from_str::<Self>(json) {
+            return Some(config.sanitized());
+        }
+        let stored: Map<String, Value> = serde_json::from_str(json).ok()?;
+        let readable: Map<String, Value> = stored
+            .into_iter()
+            .filter(|(key, value)| {
+                let single = Map::from_iter([(key.clone(), value.clone())]);
+                serde_json::from_value::<Self>(Value::Object(single)).is_ok()
+            })
+            .collect();
+        serde_json::from_value::<Self>(Value::Object(readable))
+            .ok()
+            .map(Self::sanitized)
+    }
+
     pub(crate) fn sanitized(mut self) -> Self {
         self.custom_country_code = self
             .custom_country_code
@@ -332,6 +352,28 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unknown_values_only_reset_their_own_setting() {
+        let json = r#"{
+            "presence_enabled": false,
+            "custom_country_code": "DE",
+            "pause_behavior": "added_in_a_newer_version",
+            "artwork_providers": [{"provider": "newservice", "enabled": true}],
+            "diagnostic_logging": true,
+            "setting_from_the_future": 42
+        }"#;
+        let config = AppConfig::from_json(json).expect("readable settings");
+        let expected = AppConfig {
+            presence_enabled: false,
+            custom_country_code: Some("DE".to_owned()),
+            diagnostic_logging: true,
+            ..AppConfig::default()
+        };
+        assert_eq!(config, expected);
+        assert_eq!(AppConfig::from_json("not json"), None);
+        assert_eq!(AppConfig::from_json("[1]"), None);
+    }
 
     #[test]
     fn country_code_validation() {
@@ -516,7 +558,7 @@ mod tests {
         );
         assert_eq!(StatusDisplayMode::TrackTitle.label(), "Song Title");
         assert_eq!(StatusDisplayMode::ArtistName.label(), "Artist Name");
-        assert_eq!(StatusDisplayMode::AppName.label(), "App Name (TIDAL)");
+        assert_eq!(StatusDisplayMode::AppName.label(), "TIDAL");
 
         assert_eq!(
             PauseBehavior::ShowPausedTimestamp.next(),
