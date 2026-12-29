@@ -367,6 +367,25 @@ impl FlyoutState {
         }
     }
 
+    /// Frees GPU resources while the flyout is hidden.
+    ///
+    /// The graphics driver keeps its handles and memory for as long as the factory exists, so
+    /// dropping only the render target would not release them.
+    fn release_graphics(&mut self) {
+        if self.render_resources.take().is_none() {
+            return;
+        }
+        match create_d2d_factory() {
+            Ok((factory, geometries)) => {
+                self.d2d_factory = factory;
+                self.geometries = geometries;
+            }
+            Err(err) => {
+                diagnostics::log_warn("ui", &format!("Failed to renew Direct2D factory: {err:#}"));
+            }
+        }
+    }
+
     fn focus_text_input(&mut self, control: ControlId, keyboard_focus: bool) -> bool {
         self.focused_control = keyboard_focus.then_some(control);
         let already_editing = match control {
@@ -1254,7 +1273,12 @@ unsafe extern "system" fn flyout_wnd_proc(
         {
             let action = state.handle_message(hwnd, msg, wparam, lparam);
             drop(state);
-            return apply_window_action(hwnd, action, msg, wparam, lparam);
+            let hides_window = action.hide_window;
+            let result = apply_window_action(hwnd, action, msg, wparam, lparam);
+            if hides_window && let Ok(mut state) = cell.try_borrow_mut() {
+                state.release_graphics();
+            }
+            return result;
         }
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }));
@@ -1300,6 +1324,15 @@ fn register_window_class() -> WinResult<()> {
     Ok(())
 }
 
+fn create_d2d_factory() -> Result<(ID2D1Factory, CachedGeometries)> {
+    let factory: ID2D1Factory =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+            .context("failed to create Direct2D factory")?;
+    let geometries =
+        CachedGeometries::new(&factory).context("failed to create cached D2D geometries")?;
+    Ok((factory, geometries))
+}
+
 /// State handed to `CreateWindowExW`; the window takes it out once `WM_NCCREATE` arrives.
 type PendingFlyoutState = Option<Box<RefCell<FlyoutState>>>;
 
@@ -1317,12 +1350,7 @@ impl FlyoutWindow {
     ) -> Result<Self> {
         register_window_class().context("failed to register flyout window class")?;
 
-        let d2d_factory: ID2D1Factory =
-            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
-                .context("failed to create Direct2D factory")?;
-
-        let geometries = CachedGeometries::new(&d2d_factory)
-            .context("failed to create cached D2D geometries")?;
+        let (d2d_factory, geometries) = create_d2d_factory()?;
 
         let dwrite_factory: IDWriteFactory =
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
@@ -1466,6 +1494,20 @@ mod tests {
         ] {
             unsafe { SendMessageW(flyout.hwnd, msg, Some(wparam), Some(LPARAM(0))) };
             assert!(unsafe { IsWindow(Some(flyout.hwnd)) }.as_bool());
+        }
+    }
+
+    #[test]
+    fn hiding_releases_graphics_and_the_flyout_can_paint_again() {
+        let flyout = hidden_flyout();
+        let state = unsafe {
+            &*(GetWindowLongPtrW(flyout.hwnd, GWLP_USERDATA) as *const RefCell<FlyoutState>)
+        };
+        for _ in 0..2 {
+            state.borrow_mut().paint();
+            assert!(state.borrow().render_resources.is_some());
+            unsafe { SendMessageW(flyout.hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
+            assert!(state.borrow().render_resources.is_none());
         }
     }
 }
