@@ -13,10 +13,7 @@ use windows::{
             },
             DirectWrite::IDWriteFactory,
         },
-        UI::{
-            HiDpi::GetDpiForWindow,
-            WindowsAndMessaging::{GetClientRect, KillTimer},
-        },
+        UI::WindowsAndMessaging::{GetClientRect, KillTimer},
     },
     core::{PCWSTR, w},
 };
@@ -46,9 +43,11 @@ use crate::{
             draw_rounded, draw_text_str, draw_text_wide, fill_circle, fill_diamond, fill_rounded,
             measure_caret_x, rgba,
         },
-        window::{D2DERR_RECREATE_TARGET_CODE, TIMER_ID_ANIM},
+        window::{D2DERR_RECREATE_TARGET_CODE, TIMER_ID_ANIM, window_content_scale},
     },
 };
+
+const TOOLTIP_WIDTH: f32 = 234.0;
 
 struct PaintCtx<'a> {
     target: &'a ID2D1HwndRenderTarget,
@@ -238,13 +237,13 @@ fn format_status_capsule_tooltip(
 ) -> String {
     let discord_reason = match snapshot.discord_state {
         DiscordConnectionState::Connected => "Discord: Connected",
-        DiscordConnectionState::IdleCleared => "Discord: Cleared (idle)",
-        DiscordConnectionState::PausedCleared => "Discord: Cleared (paused)",
-        DiscordConnectionState::Disabled => "Discord: Disabled",
+        DiscordConnectionState::IdleCleared => "Discord: Idle",
+        DiscordConnectionState::PausedCleared => "Discord: Hidden",
+        DiscordConnectionState::Disabled => "Discord: Off",
         DiscordConnectionState::Stopped => "Discord: Stopped",
         DiscordConnectionState::Disconnected => {
             if snapshot.state.is_some() {
-                "Discord: Disconnected (retrying)"
+                "Discord: Connecting..."
             } else {
                 "Discord: Disconnected"
             }
@@ -252,14 +251,14 @@ fn format_status_capsule_tooltip(
     };
 
     let artwork_reason = match snapshot.artwork_status {
-        ArtworkStatus::Idle => Cow::Borrowed("Artwork: Idle"),
-        ArtworkStatus::Searching => Cow::Borrowed("Artwork: Searching..."),
+        ArtworkStatus::Idle => Cow::Borrowed("Cover: None yet"),
+        ArtworkStatus::Searching => Cow::Borrowed("Cover: Searching..."),
         ArtworkStatus::Resolved(provider) => {
-            Cow::Owned(format!("Artwork: {}", provider.short_badge()))
+            Cow::Owned(format!("Cover: {}", provider.short_badge()))
         }
-        ArtworkStatus::NoProvidersEnabled => Cow::Borrowed("Artwork: No provider ready"),
-        ArtworkStatus::NotFound => Cow::Borrowed("Artwork: Not found"),
-        ArtworkStatus::Error => Cow::Borrowed("Artwork: Lookup error"),
+        ArtworkStatus::NoProvidersEnabled => Cow::Borrowed("Cover: No source ready"),
+        ArtworkStatus::NotFound => Cow::Borrowed("Cover: Not found"),
+        ArtworkStatus::Error => Cow::Borrowed("Cover: Search failed"),
     };
 
     let mut details = format!("{discord_reason} • {artwork_reason}");
@@ -672,8 +671,7 @@ impl FlyoutState {
             width: (rect.right - rect.left).max(1) as u32,
             height: (rect.bottom - rect.top).max(1) as u32,
         };
-        let dpi_u32 = unsafe { GetDpiForWindow(self.hwnd) };
-        let dpi_f = if dpi_u32 == 0 { 96.0 } else { dpi_u32 as f32 };
+        let dpi_f = window_content_scale(self.hwnd) * 96.0;
 
         if let Some(ref mut res) = self.render_resources {
             if (res.dpi - dpi_f).abs() > f32::EPSILON {
@@ -1059,7 +1057,7 @@ impl FlyoutState {
 
         draw_text_wide(
             target,
-            w!("GENERAL & BEHAVIOR"),
+            w!("GENERAL"),
             &self.formats.section_title,
             D2D_RECT_F {
                 left: 16.0,
@@ -1094,7 +1092,7 @@ impl FlyoutState {
                 &self.geometries.chevron_down
             },
             ROW_PAUSE_BEHAVIOR_TOP,
-            w!("Pause Behavior"),
+            w!("When Paused"),
             &pause_label,
             ControlId::DropdownPauseBehavior,
             pause_open,
@@ -1108,7 +1106,7 @@ impl FlyoutState {
                 &self.geometries.chevron_down
             },
             ROW_STATUS_DISPLAY_TOP,
-            w!("Compact Display"),
+            w!("Status Line"),
             self.config.status_display.label(),
             ControlId::DropdownStatusDisplay,
             display_open,
@@ -1130,7 +1128,7 @@ impl FlyoutState {
         draw_toggle_row(
             &ctx,
             ROW_TIMESTAMPS_TOP,
-            w!("Track Timestamps"),
+            w!("Progress Bar"),
             ControlId::ToggleTimestamps,
             self.anims.timestamps.current,
         );
@@ -1141,7 +1139,7 @@ impl FlyoutState {
             &TextInputView {
                 row_top: ROW_COUNTRY_INPUT_TOP,
                 input_left: COUNTRY_INPUT_LEFT,
-                label: w!("Catalog Region (ISO)"),
+                label: w!("Country"),
                 text: &self.country_state.text,
                 placeholder: &country_placeholder,
                 editing: self.country_state.focused,
@@ -1179,14 +1177,14 @@ impl FlyoutState {
         draw_toggle_row(
             &ctx,
             ROW_DIAGNOSTICS_TOP,
-            w!("Diagnostic Log"),
+            w!("Troubleshooting Log"),
             ControlId::ToggleDiagnostics,
             self.anims.diagnostics.current,
         );
 
         draw_text_wide(
             target,
-            w!("ARTWORK PROVIDERS (PRIORITY ORDER)"),
+            w!("ALBUM COVERS (SEARCHED IN THIS ORDER)"),
             &self.formats.section_title,
             D2D_RECT_F {
                 left: 16.0,
@@ -1440,7 +1438,7 @@ impl FlyoutState {
             D2D_RECT_F {
                 left: 20.0,
                 top: FOOTER_TOP + 5.0,
-                right: 254.0,
+                right: 20.0 + TOOLTIP_WIDTH,
                 bottom: FOOTER_BOTTOM - 5.0,
             },
             tooltip_brush,
@@ -1502,8 +1500,13 @@ impl FlyoutState {
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Graphics::DirectWrite::{
+        DWRITE_FACTORY_TYPE_SHARED, DWRITE_TEXT_METRICS, DWriteCreateFactory,
+    };
+
     use super::*;
     use crate::config::ArtworkProvider;
+    use crate::ui::layout::FOCUSABLE_CONTROLS;
 
     #[test]
     fn format_track_progress_formats_mm_ss_and_clamps() {
@@ -1534,6 +1537,60 @@ mod tests {
     }
 
     #[test]
+    fn footer_tooltips_fit_into_two_lines() {
+        let dwrite: IDWriteFactory =
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.expect("DirectWrite");
+        let formats = TextFormats::new(&dwrite).expect("text formats");
+        let options = [
+            DropdownKind::PauseBehavior,
+            DropdownKind::TrackLinks,
+            DropdownKind::StatusDisplay,
+        ]
+        .into_iter()
+        .flat_map(|kind| {
+            (0..kind.option_count()).map(move |idx| ControlId::DropdownOption(kind, idx))
+        });
+        let mut tooltips: Vec<String> = FOCUSABLE_CONTROLS
+            .into_iter()
+            .chain([ControlId::ProviderUp(0), ControlId::ProviderDown(2)])
+            .chain(options)
+            .map(Some)
+            .chain([None])
+            .map(|control| tooltip_for_control(control).to_owned())
+            .collect();
+        for (discord_state, note) in [
+            (
+                DiscordConnectionState::Disconnected,
+                "Waiting for the Discord desktop app",
+            ),
+            (
+                DiscordConnectionState::PausedCleared,
+                "Discord activity cleared after pause delay",
+            ),
+        ] {
+            let snapshot = UiStatusSnapshot {
+                state: Some(PlaybackState::Paused),
+                discord_state,
+                artwork_status: ArtworkStatus::Resolved(ArtworkProvider::Itunes),
+                status_note: Some(note.to_owned()),
+                ..UiStatusSnapshot::default()
+            };
+            tooltips.push(format_status_capsule_tooltip(&snapshot, None));
+        }
+
+        for tooltip in tooltips {
+            let utf16: Vec<u16> = tooltip.encode_utf16().collect();
+            let layout = unsafe {
+                dwrite.CreateTextLayout(&utf16, &formats.tooltip, TOOLTIP_WIDTH, FOOTER_BOTTOM)
+            }
+            .expect("text layout");
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&raw mut metrics) }.expect("text metrics");
+            assert!(metrics.lineCount <= 2, "too long: {tooltip}");
+        }
+    }
+
+    #[test]
     fn resolve_footer_tooltip_handles_status_capsule_and_errors() {
         let snap = UiStatusSnapshot {
             track_title: Some("Song".to_owned()),
@@ -1548,7 +1605,7 @@ mod tests {
             resolve_footer_tooltip(Some(ControlId::StatusCapsule), &snap, None, None);
         assert!(!is_err);
         assert!(tip.contains("Discord: Connected"));
-        assert!(tip.contains("Artwork: TIDAL"));
+        assert!(tip.contains("Cover: TIDAL"));
         assert!(tip.contains("Rich Presence active"));
 
         let snap_paused = UiStatusSnapshot {
@@ -1558,8 +1615,8 @@ mod tests {
         };
         let (tip_paused, _) =
             resolve_footer_tooltip(Some(ControlId::StatusCapsule), &snap_paused, None, None);
-        assert!(tip_paused.contains("Discord: Cleared (paused)"));
-        assert!(tip_paused.contains("Artwork: Searching..."));
+        assert!(tip_paused.contains("Discord: Hidden"));
+        assert!(tip_paused.contains("Cover: Searching..."));
 
         let (err_idle, is_err_idle) = resolve_footer_tooltip(
             None,

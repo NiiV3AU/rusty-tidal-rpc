@@ -41,14 +41,14 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW,
-                DestroyWindow, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, HCURSOR, HICON,
-                HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO, IsWindowVisible,
-                KillTimer, LoadCursorW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND, PostMessageW,
-                PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-                SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-                ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_CREATE,
-                WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST,
+                DestroyWindow, GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+                HCURSOR, HICON, HTCLIENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDC_NO,
+                IsWindowVisible, KillTimer, LoadCursorW, PBT_APMRESUMEAUTOMATIC, PBT_APMSUSPEND,
+                PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+                SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+                SetWindowPos, ShowWindow, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+                WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENDSESSION, WM_KEYDOWN, WM_LBUTTONDOWN,
+                WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_POWERBROADCAST,
                 WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SHOWWINDOW, WM_TIMER,
                 WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW,
                 WS_EX_TOPMOST, WS_POPUP, WTS_SESSION_UNLOCK,
@@ -68,8 +68,9 @@ use crate::{
     ui::{
         layout::{
             ControlId, CursorKind, DropdownKind, HEIGHT, TextInputKind, WIDTH,
-            compute_clamped_dpi_rect, compute_flyout_position, cursor_kind_for_control, hit_test,
-            is_point_in_tray_rect, next_focus_control,
+            compute_clamped_dpi_rect, compute_flyout_position, content_scale,
+            cursor_kind_for_control, flyout_pixel_size, hit_test, is_point_in_tray_rect,
+            next_focus_control,
         },
         state::{
             CountryInputStateMachine, FlyoutState, ShowFlyoutAt, TextInputState, ToggleAnimations,
@@ -711,9 +712,7 @@ impl FlyoutState {
                     let win_dpi = unsafe { GetDpiForWindow(hwnd) };
                     dpi_x = if win_dpi == 0 { 96 } else { win_dpi };
                 }
-                let scale = dpi_x as f32 / 96.0;
-                let win_w = (WIDTH * scale).round() as i32;
-                let win_h = (HEIGHT * scale).round() as i32;
+                let (win_w, win_h) = flyout_pixel_size(dpi_x, mi.rcWork);
 
                 let (win_x, win_y) = compute_flyout_position(
                     (tray_x, tray_y, tray_w, tray_h),
@@ -743,7 +742,13 @@ impl FlyoutState {
                     ..Default::default()
                 };
                 let clamped = if unsafe { GetMonitorInfoW(hmonitor, &raw mut mi) }.as_bool() {
-                    compute_clamped_dpi_rect(suggested, mi.rcWork)
+                    let (width, height) = flyout_pixel_size((wparam.0 & 0xFFFF) as u32, mi.rcWork);
+                    let resized = RECT {
+                        right: suggested.left + width,
+                        bottom: suggested.top + height,
+                        ..suggested
+                    };
+                    compute_clamped_dpi_rect(resized, mi.rcWork)
                 } else {
                     suggested
                 };
@@ -1445,10 +1450,17 @@ impl FlyoutWindow {
     }
 }
 
+pub(crate) fn window_content_scale(hwnd: HWND) -> f32 {
+    let mut rect = RECT::default();
+    let dpi = unsafe {
+        let _ = GetClientRect(hwnd, &raw mut rect);
+        GetDpiForWindow(hwnd)
+    };
+    content_scale(dpi, rect.bottom - rect.top)
+}
+
 fn dip_coords_from_lparam(hwnd: HWND, lparam: LPARAM) -> (f32, f32) {
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let dpi = if dpi == 0 { 96 } else { dpi };
-    let scale = dpi as f32 / 96.0;
+    let scale = window_content_scale(hwnd);
     let dip_x = f32::from((lparam.0 & 0xFFFF) as i16) / scale;
     let dip_y = f32::from(((lparam.0 >> 16) & 0xFFFF) as i16) / scale;
     (dip_x, dip_y)

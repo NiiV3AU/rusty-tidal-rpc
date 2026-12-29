@@ -502,7 +502,7 @@ impl<N: UiNotifier> CoordinatorState<N> {
                 } else {
                     (
                         DiscordConnectionState::Disconnected,
-                        Some("Waiting for Discord Desktop IPC...".to_owned()),
+                        Some("Waiting for the Discord desktop app".to_owned()),
                     )
                 }
             }

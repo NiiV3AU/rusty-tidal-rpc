@@ -55,6 +55,13 @@ pub(crate) const COUNTRY_INPUT_LEFT: f32 = 238.0;
 pub(crate) const CYCLE_BADGE_LEFT: f32 = 194.0;
 pub(crate) const CONTROL_RIGHT: f32 = 334.0;
 
+/// A click anywhere between these edges reaches the control of a settings row.
+const ROW_HIT_LEFT: f32 = CARD_LEFT;
+const ROW_HIT_RIGHT: f32 = 336.0;
+
+/// Distance in pixels between the flyout and the edges of the screen.
+const SCREEN_MARGIN: i32 = 8;
+
 pub(crate) const DROPDOWN_OPTION_HEIGHT: f32 = 24.0;
 pub(crate) const DROPDOWN_PADDING_Y: f32 = 4.0;
 pub(crate) const DROPDOWN_GAP_Y: f32 = 3.0;
@@ -263,7 +270,7 @@ pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> O
         return Some(ControlId::StatusCapsule);
     }
 
-    if (296.0..=336.0).contains(&x) {
+    if (ROW_HIT_LEFT..=ROW_HIT_RIGHT).contains(&x) {
         if (ROW_PRESENCE_TOP..=ROW_PRESENCE_TOP + ROW_HEIGHT).contains(&y) {
             return Some(ControlId::TogglePresence);
         }
@@ -276,9 +283,6 @@ pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> O
         if (ROW_DIAGNOSTICS_TOP..=ROW_DIAGNOSTICS_TOP + ROW_HEIGHT).contains(&y) {
             return Some(ControlId::ToggleDiagnostics);
         }
-    }
-
-    if (CYCLE_BADGE_LEFT..=CONTROL_RIGHT).contains(&x) {
         if (ROW_PAUSE_BEHAVIOR_TOP..=ROW_PAUSE_BEHAVIOR_TOP + ROW_HEIGHT).contains(&y) {
             return Some(ControlId::DropdownPauseBehavior);
         }
@@ -288,20 +292,15 @@ pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> O
         if (ROW_STATUS_DISPLAY_TOP..=ROW_STATUS_DISPLAY_TOP + ROW_HEIGHT).contains(&y) {
             return Some(ControlId::DropdownStatusDisplay);
         }
-    }
-
-    if (COUNTRY_INPUT_LEFT..=CONTROL_RIGHT).contains(&x)
-        && (ROW_COUNTRY_INPUT_TOP..=ROW_COUNTRY_INPUT_TOP + ROW_HEIGHT).contains(&y)
-    {
-        return Some(ControlId::CountryInput);
-    }
-
-    if (TEXT_INPUT_LEFT..=CONTROL_RIGHT).contains(&x)
-        && let Some(kind) = TextInputKind::ALL
+        if (ROW_COUNTRY_INPUT_TOP..=ROW_COUNTRY_INPUT_TOP + ROW_HEIGHT).contains(&y) {
+            return Some(ControlId::CountryInput);
+        }
+        if let Some(kind) = TextInputKind::ALL
             .into_iter()
             .find(|kind| (kind.row_top()..=kind.row_top() + ROW_HEIGHT).contains(&y))
-    {
-        return Some(ControlId::TextInput(kind));
+        {
+            return Some(ControlId::TextInput(kind));
+        }
     }
 
     for idx in 0..3 {
@@ -314,7 +313,7 @@ pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> O
             if (262.0..=284.0).contains(&x) {
                 return Some(ControlId::ProviderDown(idx));
             }
-            if (296.0..=336.0).contains(&x) {
+            if (ROW_HIT_LEFT..=ROW_HIT_RIGHT).contains(&x) {
                 return Some(ControlId::ProviderToggle(idx));
             }
         }
@@ -330,27 +329,27 @@ pub(crate) fn hit_test(x: f32, y: f32, open_dropdown: Option<DropdownKind>) -> O
 pub(crate) const fn tooltip_for_control(control: Option<ControlId>) -> &'static str {
     match control {
         Some(ControlId::StatusCapsule) => {
-            "Live status: TIDAL playback state and Discord Rich Presence IPC connection."
+            "Shows whether TIDAL is playing and Discord is connected."
         }
-        Some(ControlId::TogglePresence) => "Enables or disables Discord Rich Presence sharing.",
+        Some(ControlId::TogglePresence) => {
+            "Shows what you are listening to on your Discord profile."
+        }
         Some(ControlId::ToggleAutostart) => {
-            "Starts Rusty TIDAL RPC automatically on Windows logon."
+            "Starts this app automatically when you sign in to Windows."
         }
-        Some(ControlId::DropdownPauseBehavior) => {
-            "Opens pause handling options: Keep Paused, Clear (5m), or Clear Now."
-        }
+        Some(ControlId::DropdownPauseBehavior) => "What Discord shows while TIDAL is paused.",
         Some(ControlId::DropdownTrackLinks) => {
-            "Opens TIDAL link options: Button + Links, Button Only, Links Only, or None."
+            "How others can open the song in TIDAL from your profile."
         }
-        Some(ControlId::ToggleTimestamps) => "Shows or hides track progress timestamps in Discord.",
+        Some(ControlId::ToggleTimestamps) => "Shows the progress bar of the song in Discord.",
         Some(ControlId::DropdownStatusDisplay) => {
-            "Opens Discord compact status options: Song Title, Artist Name, or App Name."
+            "What follows \"Listening to\" below your name in Discord."
         }
         Some(ControlId::CountryInput) => {
-            "ISO 3166-1 alpha-2 country code (e.g. DE, US) or empty for Auto."
+            "Two-letter country for cover search, e.g. DE. Empty uses your Windows region."
         }
         Some(ControlId::TextInput(TextInputKind::DiscordAppId)) => {
-            "Custom Discord Application ID (17-20 digits) or empty for Default."
+            "Advanced: ID of your own Discord application. Leave empty for the default."
         }
         Some(ControlId::TextInput(TextInputKind::TidalClientId)) => {
             "Client ID of your app on developer.tidal.com. Needed for TIDAL covers and links."
@@ -359,21 +358,21 @@ pub(crate) const fn tooltip_for_control(control: Option<ControlId>) -> &'static 
             "Client Secret of your TIDAL app, stored encrypted. Ctrl+V pastes, Del removes it."
         }
         Some(ControlId::ToggleDiagnostics) => {
-            "Writes diagnostic logs to %LOCALAPPDATA%\\rusty-tidal-rpc."
+            "Writes a log for troubleshooting to %LOCALAPPDATA%\\rusty-tidal-rpc."
         }
-        Some(ControlId::ProviderUp(0)) => "#1 is already at the highest priority.",
-        Some(ControlId::ProviderUp(_)) => "Increases provider lookup priority.",
-        Some(ControlId::ProviderDown(2)) => "#3 is already at the lowest priority.",
-        Some(ControlId::ProviderDown(_)) => "Decreases provider lookup priority.",
-        Some(ControlId::ProviderToggle(_)) => "Enables or disables this artwork metadata provider.",
+        Some(ControlId::ProviderUp(0)) => "Already searched first.",
+        Some(ControlId::ProviderUp(_)) => "Search this source earlier.",
+        Some(ControlId::ProviderDown(2)) => "Already searched last.",
+        Some(ControlId::ProviderDown(_)) => "Search this source later.",
+        Some(ControlId::ProviderToggle(_)) => "Uses this source to find album covers.",
         Some(ControlId::DropdownOption(DropdownKind::PauseBehavior, 0)) => {
-            "Keep paused timestamp visible in Discord while TIDAL is paused."
+            "Keep the song visible and mark it as paused."
         }
         Some(ControlId::DropdownOption(DropdownKind::PauseBehavior, 1)) => {
-            "Clear Discord presence automatically after the configured pause delay."
+            "Remove the song from your profile once the pause lasts this long."
         }
         Some(ControlId::DropdownOption(DropdownKind::PauseBehavior, _)) => {
-            "Clear Discord presence immediately whenever TIDAL pauses."
+            "Remove the song from your profile as soon as you pause."
         }
         Some(ControlId::DropdownOption(DropdownKind::TrackLinks, 0)) => {
             "Show 'Listen on TIDAL' button (visible to others) & link title + cover."
@@ -401,38 +400,72 @@ pub(crate) const fn tooltip_for_control(control: Option<ControlId>) -> &'static 
     }
 }
 
+/// Window size in pixels, scaled down when the screen is too small for the regular size.
+pub(crate) fn flyout_pixel_size(dpi: u32, rc_work: RECT) -> (i32, i32) {
+    let scale = dpi_scale(dpi);
+    let available = (rc_work.bottom - rc_work.top - 2 * SCREEN_MARGIN) as f32;
+    let scale = if available > 0.0 {
+        scale.min(available / HEIGHT)
+    } else {
+        scale
+    };
+    (
+        (WIDTH * scale).round() as i32,
+        (HEIGHT * scale).round() as i32,
+    )
+}
+
+/// Pixels per layout unit in a window of this height, see [`flyout_pixel_size`].
+pub(crate) fn content_scale(dpi: u32, client_height: i32) -> f32 {
+    let scale = dpi_scale(dpi);
+    let regular_height = (HEIGHT * scale).round() as i32;
+    if client_height <= 0 || client_height >= regular_height {
+        scale
+    } else {
+        client_height as f32 / HEIGHT
+    }
+}
+
+const fn dpi_scale(dpi: u32) -> f32 {
+    if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
 pub(crate) fn compute_flyout_position(
     (tray_x, tray_y, tray_w, tray_h): (i32, i32, i32, i32),
     (win_w, win_h): (i32, i32),
     rc_work: RECT,
 ) -> (i32, i32) {
-    const MARGIN: i32 = 8;
-
     let tray_center_x = tray_x + (tray_w / 2);
     let tray_center_y = tray_y + (tray_h / 2);
 
     let (mut x, mut y) = if tray_y >= rc_work.bottom - 20 {
-        (tray_center_x - (win_w / 2), rc_work.bottom - win_h - MARGIN)
+        (
+            tray_center_x - (win_w / 2),
+            rc_work.bottom - win_h - SCREEN_MARGIN,
+        )
     } else if tray_y + tray_h <= rc_work.top + 20 {
-        (tray_center_x - (win_w / 2), rc_work.top + MARGIN)
+        (tray_center_x - (win_w / 2), rc_work.top + SCREEN_MARGIN)
     } else if tray_x + tray_w <= rc_work.left + 20 {
-        (rc_work.left + MARGIN, tray_center_y - (win_h / 2))
+        (rc_work.left + SCREEN_MARGIN, tray_center_y - (win_h / 2))
     } else if tray_x >= rc_work.right - 20 {
-        (rc_work.right - win_w - MARGIN, tray_center_y - (win_h / 2))
+        (
+            rc_work.right - win_w - SCREEN_MARGIN,
+            tray_center_y - (win_h / 2),
+        )
     } else {
         let is_lower_half = tray_center_y > i32::midpoint(rc_work.top, rc_work.bottom);
         let y_pos = if is_lower_half {
-            tray_y - win_h - MARGIN
+            tray_y - win_h - SCREEN_MARGIN
         } else {
-            tray_y + tray_h + MARGIN
+            tray_y + tray_h + SCREEN_MARGIN
         };
         (tray_center_x - (win_w / 2), y_pos)
     };
 
-    let min_x = rc_work.left + MARGIN;
-    let max_x = (rc_work.right - win_w - MARGIN).max(min_x);
-    let min_y = rc_work.top + MARGIN;
-    let max_y = (rc_work.bottom - win_h - MARGIN).max(min_y);
+    let min_x = rc_work.left + SCREEN_MARGIN;
+    let max_x = (rc_work.right - win_w - SCREEN_MARGIN).max(min_x);
+    let min_y = rc_work.top + SCREEN_MARGIN;
+    let max_y = (rc_work.bottom - win_h - SCREEN_MARGIN).max(min_y);
 
     x = x.clamp(min_x, max_x);
     y = y.clamp(min_y, max_y);
@@ -641,6 +674,27 @@ mod tests {
 
         let (x_left_corner, _) = compute_flyout_position((0, 1040, 24, 24), win, rc_bottom);
         assert_eq!(x_left_corner, rc_bottom.left + 8);
+    }
+
+    #[test]
+    fn flyout_shrinks_on_screens_that_are_too_small() {
+        let work_area = |height| RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: height,
+        };
+        assert_eq!(flyout_pixel_size(96, work_area(1040)), (350, 642));
+        assert_eq!(flyout_pixel_size(120, work_area(1020)), (438, 803));
+        assert_eq!(flyout_pixel_size(144, work_area(1008)), (525, 963));
+        assert!((content_scale(120, 803) - 1.25).abs() < f32::EPSILON);
+
+        let (width, height) = flyout_pixel_size(168, work_area(996));
+        assert_eq!(height, 980);
+        assert_eq!(width, 534);
+        let scale = content_scale(168, height);
+        assert!(HEIGHT.mul_add(scale, -980.0).abs() < 0.01);
+        assert!(WIDTH.mul_add(scale, -(width as f32)).abs() < 1.0);
     }
 
     #[test]
